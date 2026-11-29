@@ -42,7 +42,7 @@
           },
           "configurations": {
             "production": {
-              "baseHref": "/diaries/",
+              "baseHref": "/diaries-editor/",
               "budgets": [
                 {
                   "type": "initial",

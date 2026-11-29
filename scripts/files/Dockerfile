@@ -32,6 +32,6 @@ RUN VERSION="${VERSION}" \
 FROM nginx:alpine AS runtime
 
 COPY scripts/files/nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist/diaries-client/browser/ /usr/share/nginx/html/diaries/
+COPY --from=build /app/dist/diaries-client/browser/ /usr/share/nginx/html/diaries-editor/
 
 EXPOSE 8080
