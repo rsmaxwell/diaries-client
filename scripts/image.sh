@@ -40,7 +40,7 @@ die() {
 #
 # This script is located under:
 #
-#     diaries-client/scripts
+#     diaries-editor/scripts
 #
 # Moving up one level gives the client directory and another level gives the
 # top-level Diaries project directory.

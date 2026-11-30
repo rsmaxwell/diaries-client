@@ -3,7 +3,7 @@
   "version": 1,
   "newProjectRoot": "projects",
   "projects": {
-    "diaries-client": {
+    "diaries-editor": {
       "projectType": "application",
       "schematics": {
         "@schematics/angular:component": {
@@ -17,7 +17,7 @@
         "build": {
           "builder": "@angular/build:application",
           "options": {
-            "outputPath": "dist/diaries-client",
+            "outputPath": "dist/diaries-editor",
             "index": "src/index.html",
             "browser": "src/main.ts",
             "polyfills": [
@@ -75,10 +75,10 @@
           "builder": "@angular/build:dev-server",
           "configurations": {
             "production": {
-              "buildTarget": "diaries-client:build:production"
+              "buildTarget": "diaries-editor:build:production"
             },
             "development": {
-              "buildTarget": "diaries-client:build:development"
+              "buildTarget": "diaries-editor:build:development"
             }
           },
           "defaultConfiguration": "development"

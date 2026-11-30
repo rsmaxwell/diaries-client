@@ -112,7 +112,7 @@ function environmentOrGit(
 }
 
 const buildInfo = {
-  name: 'diaries-client',
+  name: 'diaries-editor',
   version: calculateVersion(),
   buildID: process.env.BUILD_ID || '(none)',
   builddate:

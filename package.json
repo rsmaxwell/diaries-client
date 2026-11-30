@@ -1,5 +1,5 @@
 {
-  "name": "diaries-client",
+  "name": "diaries-editor",
   "version": "0.0.0",
   "scripts": {
     "ng": "ng",

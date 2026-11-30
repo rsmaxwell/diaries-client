@@ -4,7 +4,7 @@ rem Diaries client regression: all Angular unit tests and build.
 rem Run from CMD, or invoke using cmd.exe /c from Cygwin.
 
 pushd "%~dp0..\.." || (
-  echo FAIL: Cannot open diaries-client directory.
+  echo FAIL: Cannot open diaries-editor directory.
   exit /b 1
 )
 
@@ -20,7 +20,7 @@ if errorlevel 1 (
   exit /b 1
 )
 if not exist "node_modules\" (
-  echo FAIL: node_modules missing. Run npm ci in diaries-client first.
+  echo FAIL: node_modules missing. Run npm ci in diaries-editor first.
   popd
   exit /b 1
 )
