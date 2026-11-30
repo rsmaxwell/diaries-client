@@ -1,4 +1,4 @@
-# diaries-client
+# diaries-editor
 
 `diaries-client` is the Angular/TypeScript browser client for the Diaries application.
 
