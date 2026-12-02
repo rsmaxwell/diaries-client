@@ -59,7 +59,9 @@ export class ConfigService {
       return this.configPromise;
     }
 
-    this.configPromise = lastValueFrom(this.http.get<Config>(this.configUrl))
+    // Bypass any response cached before runtime config was marked no-store.
+    const requestUrl = `${this.configUrl}?runtime=${Date.now()}`;
+    this.configPromise = lastValueFrom(this.http.get<Config>(requestUrl))
       .then(config => {
         this.configCache = {
           ...config,
@@ -106,13 +108,13 @@ export class ConfigService {
   private buildResponderBaseUrl(config: Config): string {
 
     // Production/proxied case:
-    // https://pluto.rsmaxwell.co.uk -> https://pluto.rsmaxwell.co.uk/diaries-responder    
+    // https://pluto.rsmaxwell.co.uk -> https://pluto.rsmaxwell.co.uk/diaries-responder
     if (config.responderBaseUrlMode === 'same-origin') {
       return `${window.location.origin}/diaries-responder`;
     }
 
     // Local/direct case:
-    // http://localhost:4200 -> http://localhost:8081    
+    // http://localhost:4200 -> http://localhost:8081
     if (config.responderBaseUrlMode === 'same-host-port') {
       const url = new URL(window.location.origin);
       url.port = String(config.responderBaseUrlPort ?? 8081);
@@ -121,7 +123,7 @@ export class ConfigService {
 
     // Explicit URL:
     // http://localhost:8081
-    // https://pluto.rsmaxwell.co.uk/diaries-responder    
+    // https://pluto.rsmaxwell.co.uk/diaries-responder
     const configured = config.responderBaseUrl?.trim();
     if (!configured) {
       throw new Error('baseUrl is required when baseUrlMode is not set');

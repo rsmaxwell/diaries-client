@@ -5,12 +5,12 @@
 
   "responderBaseUrl": "http://localhost:8081",
 
-  "username": "diaries-client",
+  "username": "diaries-editor",
   "password": "secret-2",
 
   "diaries": "diaries",
   "files": "files",
-  "clientId": "client",
+  "clientId": "diaries-editor",
   "keepalive": 60,
   "reconnectPeriod": 1000,
   "connectTimeout": 30000,

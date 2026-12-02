@@ -1,6 +1,6 @@
 # diaries-editor
 
-`diaries-client` is the Angular/TypeScript browser client for the Diaries application.
+`diaries-editor` is the Angular/TypeScript browser client for the Diaries application.
 
 It provides the user interface for viewing and editing diaries, pages, fragments, marquees, and associated images. It communicates with the Java responder through MQTT RPC and subscribes to retained MQTT topic-tree objects to keep the UI synchronised with server state.
 
@@ -8,7 +8,7 @@ This project is one part of the wider Diaries system:
 
 ```text id="1gl0ra"
 diaries/
-  diaries-client/       Angular browser client
+  diaries-editor/       Angular browser client
   diaries-responder/    Java MQTT responder/server
 ```
 
@@ -95,7 +95,7 @@ npm run build
 The build output is written to:
 
 ```text id="1bz4pi"
-dist/diaries-client
+dist/diaries-editor
 ```
 
 The default build configuration is currently the development configuration.
@@ -295,7 +295,7 @@ The durable implementation introduced or materially extended these areas:
 | `src/app/fragment/image-fragment-authoring-errors.ts` | deliberate 400/401/403/409/500 authoring diagnostics |
 | `src/app/dayview/` | mixed MARQUEE/IMAGE chronology, navigation and reorder regression coverage |
 
-The completed feature record and detailed evidence are under `change-control/complete/0027-FEAT - add ImageFragment editing to diaries-client/`.
+The completed feature record and detailed evidence are under `change-control/complete/0027-FEAT - add ImageFragment editing to diaries-editor/`.
 
 
 ### 0051 — IMAGE links, source Marquees and Day Reader media (21 Nov 2026)
@@ -321,7 +321,7 @@ Many bugs involve both the Angular client and the Java responder. For example, a
 
 ## Reader-style design foundation
 
-The client shares the reader-oriented visual language established by `diaries-web`, but does not load styles or assets from that application at runtime. The central source of truth is `src/styles/_tokens.scss`. It defines the warm reader palette and typography roles, and emits matching `--diaries-*` CSS custom properties for component and CDK overlay use.
+The client shares the reader-oriented visual language established by `diaries-reader`, but does not load styles or assets from that application at runtime. The central source of truth is `src/styles/_tokens.scss`. It defines the warm reader palette and typography roles, and emits matching `--diaries-*` CSS custom properties for component and CDK overlay use.
 
 The semantic palette is:
 
@@ -359,7 +359,7 @@ Responsive decisions are based on content rather than named devices:
 
 Reader columns remain constrained at wide widths, while forms and dialog surfaces use fluid widths with viewport-safe maximums. Global `focus-visible` treatment uses the dedicated focus token, and icon-only controls provide accessible labels. Error, selection, lock and progress states include text, borders, button state or live-region semantics so colour is not their only signal. Non-essential transitions collapse when `prefers-reduced-motion: reduce` is active.
 
-The Angular client intentionally differs from static `diaries-web` where editing requires Golden Layout tabs and splitters, Quill controls, lock/save indicators, drag handles, file management and marquee manipulation. CDK drag handles are labelled and visually distinct, but reordering remains a pointer/drag interaction; a keyboard reordering command is not currently implemented.
+The Angular client intentionally differs from static `diaries-reader` where editing requires Golden Layout tabs and splitters, Quill controls, lock/save indicators, drag handles, file management and marquee manipulation. CDK drag handles are labelled and visually distinct, but reordering remains a pointer/drag interaction; a keyboard reordering command is not currently implemented.
 
 ## Useful commands
 
@@ -401,7 +401,7 @@ Typical responsibilities are:
 
 ## Relationship to diaries-responder
 
-`diaries-client` should remain consistent with `diaries-responder`.
+`diaries-editor` should remain consistent with `diaries-responder`.
 
 In particular, both sides should agree on:
 

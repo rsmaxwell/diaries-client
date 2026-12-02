@@ -143,6 +143,6 @@ fs.writeFileSync(
 );
 
 console.log(
-  `Generated client build information: ${outputFile}`
+  `Generated Editor build information: ${outputFile}`
 );
-console.log(`Client version: ${buildInfo.version}`);
+console.log(`Editor version: ${buildInfo.version}`);
