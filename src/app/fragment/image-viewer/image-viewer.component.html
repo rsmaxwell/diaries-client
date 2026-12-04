@@ -5,13 +5,15 @@
     <button type="button" (click)="zoomOut()" [disabled]="!imageURL" aria-label="Zoom out" title="Zoom out">−</button>
     <button type="button" (click)="zoomIn()" [disabled]="!imageURL" aria-label="Zoom in" title="Zoom in">+</button>
     <button type="button" (click)="fitPage('button')" [disabled]="!imageURL">Fit page</button>
-    <button type="button" (click)="fitSelection()" [disabled]="!imageURL || !marquee">Fit selection</button>
+    <button type="button" (click)="fitSelection()" [disabled]="!imageURL || !displayedMarquee">Fit selection</button>
     <button
       type="button"
       (click)="toggleMarqueeDisplayMode()"
-      [disabled]="!imageURL || !marquee"
-      [attr.aria-label]="marqueeDisplayMode === 'focus' ? 'Use highlight style for the selected marquee' : 'Use focus style for the selected marquee'">
-      {{ marqueeDisplayMode === 'focus' ? 'Use highlight style' : 'Use focus style' }}
+      [disabled]="!canToggleMarqueeDisplay"
+      [attr.title]="canToggleMarqueeDisplay ? null : 'Select a marquee first'"
+      [attr.aria-pressed]="effectiveMarqueeDisplayMode === 'all'"
+      [attr.aria-label]="effectiveMarqueeDisplayMode === 'current' ? 'Show all source regions on this page' : 'Show only the current source region'">
+      {{ effectiveMarqueeDisplayMode === 'current' ? 'Show all' : 'Show current' }}
     </button>
   </div>
 </header>
@@ -31,9 +33,8 @@
     height="100%"
     [attr.viewBox]="'0 0 ' + width + ' ' + height"
     [ngClass]="[cursorStyle]"
-    [class.highlight-mode]="marqueeDisplayMode === 'highlight'"
     [attr.aria-label]="imageURL ? sourceName + ', diary source page with selected marquee' : 'No diary source page image selected'"
-    role="img"
+    role="group"
     (wheel)="onWheel($event)"
     (pointerdown)="onPointerDown($event)"
     (pointermove)="onPointerMove($event)"
@@ -43,73 +44,33 @@
     (keydown)="onKeyDown($any($event))"
     tabindex="0">
   <g [attr.transform]="transformStyle">
-    <defs id="defs1">
-      <mask maskUnits="userSpaceOnUse" id="mask15">
-        <g id="g17" style="display:inline">
-          <rect
-            id="rect-base"
-            x="0"
-            y="0"
-            [attr.width]="width"
-            [attr.height]="height"
-            class="baseMask15"
-          />
-        </g>
-      </mask>
-
-      <mask maskUnits="userSpaceOnUse" id="mask16">
-        <g id="g18" style="display:inline">
-          <rect
-            id="rect-base"
-            x="0"
-            y="0"
-            [attr.width]="width"
-            [attr.height]="height"
-            class="baseMask16"
-          />
-          <g *ngIf="marquee">            
-            <rect
-              id="rect-selected"
-              [attr.x]="marquee.rectangle.x"
-              [attr.y]="marquee.rectangle.y"
-              [attr.width]="marquee.rectangle.width"
-              [attr.height]="marquee.rectangle.height"
-              class="selectedMask"
-            />
-          </g>
-        </g>
+    <defs>
+      <mask id="editor-selection-mask" maskUnits="objectBoundingBox" maskContentUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">
+        <rect x="0" y="0" [attr.width]="width" [attr.height]="height" fill="white" />
+        @if (displayedMarquee; as selected) {
+          <rect [attr.x]="selected.rectangle.x" [attr.y]="selected.rectangle.y"
+            [attr.width]="selected.rectangle.width" [attr.height]="selected.rectangle.height" fill="black" />
+        }
+        @for (other of visibleOtherMarquees; track other.id) {
+          <rect [attr.x]="other.rectangle.x" [attr.y]="other.rectangle.y"
+            [attr.width]="other.rectangle.width" [attr.height]="other.rectangle.height" fill="black" />
+        }
       </mask>
     </defs>
-
-    <image
-      id="image1"
-      [attr.href]="imageURL"
-      x="0"
-      y="0"
-      [attr.width]="width"
-      [attr.height]="height"
-      mask="url(#mask15)"
-    />
-
-    <image
-      id="image2"
-      [attr.href]="imageURL"
-      x="0"
-      y="0"
-      [attr.width]="width"
-      [attr.height]="height"
-      mask="url(#mask16)"
-      style="pointer-events: none"
-    />
-
-    <rect
-      *ngIf="marquee"
-      [attr.x]="marquee.rectangle.x"
-      [attr.y]="marquee.rectangle.y"
-      [attr.width]="marquee.rectangle.width"
-      [attr.height]="marquee.rectangle.height"
-      class="selected-outline"
-    />
+    <image id="image1" [attr.href]="imageURL" x="0" y="0" [attr.width]="width" [attr.height]="height" />
+    @if (displayedMarquee) {
+      <rect class="viewer-dimming" x="0" y="0" [attr.width]="width" [attr.height]="height" mask="url(#editor-selection-mask)" />
+    }
+    @for (other of visibleOtherMarquees; track other.id) {
+      <rect class="marquee-target" [attr.x]="other.rectangle.x" [attr.y]="other.rectangle.y"
+        [attr.width]="other.rectangle.width" [attr.height]="other.rectangle.height"
+        role="link" tabindex="0" [attr.aria-label]="'Open fragment ' + other.fragmentId"
+        (keydown)="onOtherMarqueeKeyDown($event, other)" />
+    }
+    @if (displayedMarquee; as selected) {
+      <rect class="selected-outline" [attr.x]="selected.rectangle.x" [attr.y]="selected.rectangle.y"
+        [attr.width]="selected.rectangle.width" [attr.height]="selected.rectangle.height" />
+    }
   </g>
   </svg>
 </div>

@@ -42,7 +42,7 @@ type InteractionMode =
   | 'resizing-marquee'
   | 'pinching';
 
-type MarqueeDisplayMode = 'focus' | 'highlight';
+type MarqueeDisplayMode = 'current' | 'all';
 
 interface PointerInteraction {
   mode: InteractionMode;
@@ -114,7 +114,8 @@ export class ImageViewerComponent implements OnInit, AfterViewInit, OnDestroy {
   marquee: Marquee | null = null;
   cursorStyle = '';
   hasSelectedFragment = false;
-  marqueeDisplayMode: MarqueeDisplayMode = 'focus';
+  private static readonly DISPLAY_MODE_KEY = 'diaries-editor-show-all-marquees';
+  marqueeDisplayMode: MarqueeDisplayMode = this.readMarqueeDisplayMode();
 
   constructor(
     private router: Router,
@@ -260,9 +261,36 @@ export class ImageViewerComponent implements OnInit, AfterViewInit, OnDestroy {
     return m.id;
   }
 
+  get displayedMarquee(): Marquee | null {
+    return this.imageURL && this.marquee?.pageId === this.page.id ? this.marquee : null;
+  }
+
+  // A page without a current marquee must remain navigable. Do not persist
+  // this temporary override of the user's preferred display mode.
+  get effectiveMarqueeDisplayMode(): MarqueeDisplayMode {
+    return this.displayedMarquee ? this.marqueeDisplayMode : 'all';
+  }
+
+  get visibleOtherMarquees(): Marquee[] {
+    return this.imageURL && this.effectiveMarqueeDisplayMode === 'all' ? this.otherMarquees : [];
+  }
+
+  get canToggleMarqueeDisplay(): boolean {
+    return !!this.imageURL && !!this.displayedMarquee;
+  }
+
+  onOtherMarqueeKeyDown(event: KeyboardEvent, marquee: Marquee): void {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (this.visibleOtherMarquees.some(m => m.id === marquee.id)) {
+      void this.onSelectMarquee(marquee);
+    }
+  }
+
   get otherMarquees(): Marquee[] {
-    const selectedId = this.marquee?.id;
-    return this.marquees.filter(m => m.id !== selectedId);
+    const selectedId = this.displayedMarquee?.id;
+    return this.marquees.filter(m => m.pageId === this.page.id && m.id !== selectedId);
   }
 
   // -----------------------------------------------------------------------------
@@ -310,7 +338,7 @@ export class ImageViewerComponent implements OnInit, AfterViewInit, OnDestroy {
     this.pointerInteraction.startPoint = pointerPosition;
     this.pointerInteraction.lastPoint = pointerPosition;
 
-    const hasSelectedMarquee = this.marquee != null;
+    const hasSelectedMarquee = this.displayedMarquee != null;
 
     const selectedResizeEdge =
       hasSelectedMarquee && isEditMarqueeMode
@@ -793,8 +821,11 @@ export class ImageViewerComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private marqueeAtPointer(pointerPosition: DOMPoint): Marquee | undefined {
-    for (let i = this.marquees.length - 1; i >= 0; i--) {
-      const m = this.marquees[i];
+    const selected = this.displayedMarquee;
+    if (selected && this.pointInBounds(pointerPosition, this.marqueeBoundsInSvgFor(selected))) return selected;
+    const visible = this.visibleOtherMarquees;
+    for (let i = visible.length - 1; i >= 0; i--) {
+      const m = visible[i];
 
       if (this.pointInBounds(pointerPosition, this.marqueeBoundsInSvgFor(m))) {
         return m;
@@ -1410,8 +1441,19 @@ export class ImageViewerComponent implements OnInit, AfterViewInit, OnDestroy {
     this.offsetY = (this.height - rectangle.height * nextScale) / 2 - rectangle.y * nextScale;
   }
 
+  private readMarqueeDisplayMode(): MarqueeDisplayMode {
+    try {
+      return window.sessionStorage.getItem(ImageViewerComponent.DISPLAY_MODE_KEY) === 'true' ? 'all' : 'current';
+    } catch { return 'current'; }
+  }
+
   toggleMarqueeDisplayMode(): void {
-    this.marqueeDisplayMode = this.marqueeDisplayMode === 'focus' ? 'highlight' : 'focus';
+    if (!this.canToggleMarqueeDisplay) return;
+    this.marqueeDisplayMode = this.marqueeDisplayMode === 'current' ? 'all' : 'current';
+    try {
+      window.sessionStorage.setItem(ImageViewerComponent.DISPLAY_MODE_KEY, String(this.marqueeDisplayMode === 'all'));
+    } catch { /* Display remains usable without storage. */ }
+    if (this.marqueeDisplayMode === 'all') this.fitPage('show all marquees');
   }
 
   private zoomAroundPageCentre(factor: number): void {

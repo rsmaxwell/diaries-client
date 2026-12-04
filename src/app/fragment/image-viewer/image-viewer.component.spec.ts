@@ -50,14 +50,97 @@ describe('ImageViewerComponent source heading', () => {
     expect(component.transformStyle).toBe('translate(-210, -45) scale(2.7)');
   });
 
-  it('toggles between focus and highlight marquee presentation', () => {
-    const component = createComponent();
+  describe('marquee visibility', () => {
+    const key = 'diaries-editor-show-all-marquees';
+    let previous: string | null;
+    beforeEach(() => { previous = sessionStorage.getItem(key); sessionStorage.removeItem(key); });
+    afterEach(() => { if (previous === null) sessionStorage.removeItem(key); else sessionStorage.setItem(key, previous); });
 
-    expect(component.marqueeDisplayMode).toBe('focus');
-    component.toggleMarqueeDisplayMode();
-    expect(component.marqueeDisplayMode).toBe('highlight');
-    component.toggleMarqueeDisplayMode();
-    expect(component.marqueeDisplayMode).toBe('focus');
+    function setup() {
+      const c = createComponent();
+      (c as any).page = new Page(3, 1, 'img2357', '.jpg', 1200, 1800, 1000, 1);
+      c.imageURL = '/page.jpg';
+      const selected = new Marquee(7, 1, 11, 3, new Rectangle(100, 200, 100, 100));
+      const other = new Marquee(8, 1, 12, 3, new Rectangle(300, 400, 100, 100));
+      const stale = new Marquee(9, 1, 13, 4, new Rectangle(500, 600, 100, 100));
+      c.marquee = selected;
+      (c as any).marquees = [selected, other, stale];
+      return { c, selected, other };
+    }
+
+    it('defaults to current, reveals same-page targets, persists mode and preserves selection', () => {
+      const { c, selected, other } = setup();
+      expect(c.marqueeDisplayMode).toBe('current');
+      expect(c.visibleOtherMarquees).toEqual([]);
+      expect((c as any).marqueeAtPointer(new DOMPoint(350, 450))).toBeUndefined();
+      c.toggleMarqueeDisplayMode();
+      expect(c.marqueeDisplayMode).toBe('all');
+      expect(c.visibleOtherMarquees).toEqual([other]);
+      expect((c as any).marqueeAtPointer(new DOMPoint(350, 450))).toBe(other);
+      expect(c.marquee).toBe(selected);
+      expect(createComponent().marqueeDisplayMode).toBe('all');
+      c.toggleMarqueeDisplayMode();
+      expect(c.marqueeDisplayMode).toBe('current');
+    });
+
+    it('shows all without selection, blocks toggling and restores the current preference on selection', () => {
+      const { c, selected, other } = setup();
+      c.marquee = null;
+      expect(c.marqueeDisplayMode).toBe('current');
+      expect(c.effectiveMarqueeDisplayMode).toBe('all');
+      expect(c.visibleOtherMarquees).toEqual([selected, other]);
+      expect(c.canToggleMarqueeDisplay).toBeFalse();
+      expect((c as any).marqueeAtPointer(new DOMPoint(350, 450))).toBe(other);
+      const select = spyOn(c, 'onSelectMarquee').and.resolveTo();
+      c.onOtherMarqueeKeyDown(new KeyboardEvent('keydown', { key: 'Enter' }), other);
+      expect(select).toHaveBeenCalledOnceWith(other);
+      c.toggleMarqueeDisplayMode();
+      expect(c.marqueeDisplayMode).toBe('current');
+      expect(sessionStorage.getItem(key)).toBeNull();
+      c.marquee = other;
+      expect(c.canToggleMarqueeDisplay).toBeTrue();
+      expect(c.effectiveMarqueeDisplayMode).toBe('current');
+      expect(c.visibleOtherMarquees).toEqual([]);
+      c.marquee = null;
+      expect(c.visibleOtherMarquees).toEqual([selected, other]);
+    });
+
+    it('retains all preference across deselection and reselection', () => {
+      const { c, selected, other } = setup();
+      c.toggleMarqueeDisplayMode();
+      c.marquee = null;
+      expect(c.canToggleMarqueeDisplay).toBeFalse();
+      expect(c.visibleOtherMarquees).toEqual([selected, other]);
+      c.toggleMarqueeDisplayMode();
+      c.marquee = other;
+      expect(c.marqueeDisplayMode).toBe('all');
+      expect(c.visibleOtherMarquees).toEqual([selected]);
+      expect(createComponent().marqueeDisplayMode).toBe('all');
+    });
+
+    it('ignores stale selection and geometry on page changes and handles no image or regions', () => {
+      const { c } = setup();
+      (c as any).page = new Page(4, 1, 'next', '.jpg', 1200, 1800, 1000, 1);
+      expect(c.displayedMarquee).toBeNull();
+      expect(c.effectiveMarqueeDisplayMode).toBe('all');
+      expect(c.visibleOtherMarquees.map(m => m.id)).toEqual([9]);
+      expect(c.canToggleMarqueeDisplay).toBeFalse();
+      (c as any).page = new Page(5, 1, 'new', '.jpg', 1200, 1800, 1000, 1);
+      expect(c.visibleOtherMarquees).toEqual([]);
+      c.imageURL = '';
+      expect(c.visibleOtherMarquees).toEqual([]);
+      expect(c.canToggleMarqueeDisplay).toBeFalse();
+    });
+
+    it('selects visible targets by keyboard only in all mode', () => {
+      const { c, other } = setup();
+      const select = spyOn(c, 'onSelectMarquee').and.resolveTo();
+      c.onOtherMarqueeKeyDown(new KeyboardEvent('keydown', { key: 'Enter' }), other);
+      expect(select).not.toHaveBeenCalled();
+      c.toggleMarqueeDisplayMode();
+      c.onOtherMarqueeKeyDown(new KeyboardEvent('keydown', { key: ' ' }), other);
+      expect(select).toHaveBeenCalledOnceWith(other);
+    });
   });
 });
 
