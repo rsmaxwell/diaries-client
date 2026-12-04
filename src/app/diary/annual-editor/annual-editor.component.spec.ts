@@ -1,3 +1,4 @@
+import { EditorSignOutService } from '../../user/signout/editor-sign-out.service';
 import { of, Subject, throwError } from 'rxjs';
 import { Fragment } from '../../model/fragment';
 import { AnnualEditorComponent } from './annual-editor.component';
@@ -15,7 +16,7 @@ describe('AnnualEditorComponent (0054)', () => {
     ...overrides
   } as Fragment);
 
-  function fixture() {
+  function fixture(signOut?: EditorSignOutService) {
     const mqtt = { getConnection: jasmine.createSpy('getConnection').and.resolveTo({}) };
     const lists = { subscribeToTopicTree$: jasmine.createSpy('subscribeToTopicTree$').and.returnValue(of([])) };
     const rpc = {
@@ -31,7 +32,7 @@ describe('AnnualEditorComponent (0054)', () => {
     };
     const alerts = { error: jasmine.createSpy('error') };
     const reorder = new FragmentReorderService(rpc as any, locks as any);
-    const component = new AnnualEditorComponent(mqtt as any, lists as any, rpc as any, locks as any, alerts as any, reorder);
+    const component = new AnnualEditorComponent(mqtt as any, lists as any, rpc as any, locks as any, alerts as any, reorder, signOut);
     component.diaryId = 1;
     component.year = 1830;
     return { component, mqtt, lists, rpc, locks, alerts };
@@ -201,6 +202,161 @@ describe('AnnualEditorComponent (0054)', () => {
     component.editingId = null;
     component.busy = true;
     await component.drop({ previousIndex: 0, currentIndex: 1 } as any);
+    expect(rpc.updateFragment$).not.toHaveBeenCalled();
+  });
+
+  it('reports annual save failure and success explicitly', async () => {
+    const { component, rpc } = fixture();
+    const item = fragment();
+    await component.beginEdit(item);
+    component.editText = '<p>Edited</p>';
+    rpc.updateFragment$.and.returnValue(throwError(() => new Error('failed')));
+    expect(await component.save(item)).toBeFalse();
+    expect(component.editText).toBe('<p>Edited</p>');
+    rpc.updateFragment$.and.returnValue(of(item));
+    expect(await component.save(item)).toBeTrue();
+  });
+
+  it('reports annual creation failure without discarding the new buffer', async () => {
+    const { component, rpc } = fixture();
+    component.newText = '<p>New</p>';
+    rpc.addAnnualFragment$.and.returnValue(throwError(() => new Error('failed')));
+    expect(await component.add()).toBeFalse();
+    expect(component.newText).toBe('<p>New</p>');
+    rpc.addAnnualFragment$.and.returnValue(of(fragment()));
+    expect(await component.add()).toBeTrue();
+    expect(component.newText).toBe('');
+  });
+
+  it('preserves the annual buffer on sign-out unlock and reacquires before retrying save', async () => {
+    const { component, locks, rpc } = fixture();
+    const item = fragment();
+    await component.beginEdit(item);
+    component.editText = '<p>Keep this</p>';
+    component.suspendForSignOut();
+    await component.releaseLocksForSignOut();
+    expect(component.editingId).toBe(item.id);
+    expect(component.editText).toBe('<p>Keep this</p>');
+    component.resumeAfterSignOut();
+    locks.lockFragmentForEdit.and.resolveTo(false);
+    expect(await component.save(item)).toBeFalse();
+    expect(rpc.updateFragment$).not.toHaveBeenCalled();
+    locks.lockFragmentForEdit.and.resolveTo(true);
+    expect(await component.save(item)).toBeTrue();
+    expect(locks.lockFragmentForEdit).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports failed sign-out unlock and retries without discarding the buffer', async () => {
+    const { component, locks } = fixture();
+    await component.beginEdit(fragment());
+    component.editText = '<p>Keep this</p>';
+    component.suspendForSignOut();
+    locks.unlockFragment.and.resolveTo(false);
+    await expectAsync(component.releaseLocksForSignOut()).toBeRejected();
+    expect(component.editText).toBe('<p>Keep this</p>');
+    locks.unlockFragment.and.resolveTo(true);
+    await component.releaseLocksForSignOut();
+    component.ngOnDestroy();
+    expect(locks.unlockFragment).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for an outstanding annual save before releasing locks', async () => {
+    const { component, locks, rpc } = fixture();
+    const item = fragment();
+    const pending = new Subject<Fragment>();
+    rpc.updateFragment$.and.returnValue(pending);
+    await component.beginEdit(item);
+    component.editText = '<p>Saving</p>';
+    const save = component.save(item);
+    component.suspendForSignOut();
+    const cleanup = component.releaseLocksForSignOut();
+    expect(locks.unlockFragment).not.toHaveBeenCalled();
+    pending.next(item); pending.complete();
+    expect(await save).toBeTrue();
+    await cleanup;
+    expect(locks.unlockFragment).not.toHaveBeenCalled();
+  });
+
+  it('registers a new annual draft and saves it before ending the session', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, rpc } = fixture(coordinator);
+    component.newText = '<p>Draft</p>';
+    const end = jasmine.createSpy('end');
+    expect(await coordinator.signOut(async () => {
+      expect(component.signOutSuspended).toBeTrue();
+      expect(await component.add()).toBeFalse();
+      return 'save';
+    }, end)).toBe('signed-out');
+    expect(rpc.addAnnualFragment$).toHaveBeenCalledTimes(1);
+    expect(component.newText).toBe('');
+    expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves annual changes on cancel and unregisters on destruction', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, locks } = fixture(coordinator);
+    await component.beginEdit(fragment());
+    component.editText = '<p>Unsaved</p>';
+    const end = jasmine.createSpy('end');
+    expect(await coordinator.signOut(async () => 'cancel', end)).toBe('cancelled');
+    expect(component.editText).toBe('<p>Unsaved</p>');
+    expect(component.signOutSuspended).toBeFalse();
+    expect(locks.unlockFragment).not.toHaveBeenCalled();
+    component.ngOnDestroy();
+    const choose = jasmine.createSpy('choose');
+    expect(await coordinator.signOut(choose, end)).toBe('signed-out');
+    expect(choose).not.toHaveBeenCalled();
+  });
+
+  it('refuses to silently discard an inactive annual draft when saving', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, rpc } = fixture(coordinator);
+    component.newType = 'IMAGE';
+    component.newImageId = 12;
+    component.newText = '<p>Other draft</p>';
+    const end = jasmine.createSpy('end');
+    await expectAsync(coordinator.signOut(async () => 'save', end)).toBeRejected();
+    expect(component.newText).toBe('<p>Other draft</p>');
+    expect(component.signOutSuspended).toBeFalse();
+    expect(rpc.addAnnualFragment$).not.toHaveBeenCalled();
+    expect(end).not.toHaveBeenCalled();
+  });
+
+  it('does not move a new annual draft to another inferred year', () => {
+    const { component } = fixture();
+    component.newText = '<p>Draft</p>';
+    component.pages = [{ id: 7, diaryId: 1 }] as any;
+    (component as any).datedFragments = [fragment({ pageId: 7, placement: 'DATED', year: 1828 })];
+    (component as any).initialiseYearFromDated();
+    expect(component.year).toBe(1830);
+  });
+
+  it('preserves a new draft and refuses Save sign-out after a diary change', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, rpc } = fixture(coordinator);
+    component.newText = '<p>Draft</p>';
+    const end = jasmine.createSpy('end');
+    await expectAsync(coordinator.signOut(async () => {
+      component.diaryId = 2;
+      component.ngOnChanges({ diaryId: { previousValue: 1, currentValue: 2, firstChange: false, isFirstChange: () => false } });
+      return 'save';
+    }, end)).toBeRejected();
+    expect(component.year).toBe(1830);
+    expect(component.newText).toBe('<p>Draft</p>');
+    expect(rpc.addAnnualFragment$).not.toHaveBeenCalled();
+    expect(end).not.toHaveBeenCalled();
+  });
+
+  it('preserves an edited row removed by retained updates and refuses unsafe saves', async () => {
+    const { component, rpc } = fixture();
+    const item = fragment();
+    component.fragments = [item];
+    await component.beginEdit(item);
+    component.editText = '<p>Draft</p>';
+    (component as any).acceptGroup([], 1830, 'PREAMBLE');
+    expect(component.fragments.map(f => f.id)).toEqual([item.id]);
+    expect(component.editText).toBe('<p>Draft</p>');
+    expect(await component.save(item)).toBeFalse();
     expect(rpc.updateFragment$).not.toHaveBeenCalled();
   });
 

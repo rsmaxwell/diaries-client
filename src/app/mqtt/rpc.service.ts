@@ -1,4 +1,4 @@
-import { catchError, forkJoin, from, map, Observable, Subscriber, switchMap, tap, throwError } from "rxjs";
+import { catchError, defer, finalize, forkJoin, from, map, Observable, Subscriber, switchMap, tap, throwError } from "rxjs";
 import { MqttService } from "./mqtt.service";
 import { Buffer } from 'buffer';
 import mqtt, { IClientPublishOptions, IPublishPacket } from "mqtt";
@@ -27,7 +27,13 @@ import { UploadFileResponse } from "../model/UploadFileResponse";
 import { Router } from "@angular/router";
 import { BuildInfo } from "../model/build-info";
 import { DeleteImageReply } from '../model/delete-image-reply';
+import { SessionFragmentLocks } from '../fragment/session-fragment-locks';
 import { Step13RpcDiagnostics } from './step13-rpc-diagnostics';
+
+/** A response belonging to an authentication session that has ended. */
+export class StaleAuthenticationError extends Error {
+    constructor() { super('Authentication session changed'); this.name = 'StaleAuthenticationError'; }
+}
 
 export class RpcError extends Error {
     constructor(
@@ -48,6 +54,44 @@ export class RpcService {
     private subscribedTopics = new Set<string>();
     private listenerAttached = false;
     private readonly step13RpcDiagnostics = isDevMode() ? new Step13RpcDiagnostics() : null;
+
+    private readonly fragmentLocks = new SessionFragmentLocks();
+
+    get fragmentLockGeneration(): number {
+        return this.accessTokenService.authenticationGeneration;
+    }
+
+    sessionFragmentLockIds(): number[] {
+        return this.fragmentLocks.ids(this.fragmentLockGeneration);
+    }
+
+    async settleFragmentLockOperations(): Promise<void> {
+        await this.fragmentLocks.settle(this.fragmentLockGeneration);
+    }
+
+    private trackedFragmentRpc$(id: number, acquire: boolean,
+        request: (generation: number) => Observable<number>): Observable<number> {
+        return defer(() => {
+            const generation = this.fragmentLockGeneration;
+            const operation = this.fragmentLocks.begin(generation, id, acquire);
+            return defer(() => request(generation)).pipe(
+                tap(() => {
+                    if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
+                    operation.acknowledge();
+                }),
+                catchError(err => {
+                    // A transport error or server error may occur after the DB commit.
+                    // Only explicit pre-commit rejections disprove this attempt.
+                    if (acquire && err instanceof RpcError &&
+                        (err.status === HttpStatusCode.Conflict || err.status === HttpStatusCode.BadRequest)) {
+                        operation.reject();
+                    }
+                    return throwError(() => err);
+                }),
+                finalize(() => operation.finish())
+            );
+        });
+    }
 
     // map of correlationIds to handlers
     private responseHandlers = new Map<string, {
@@ -178,6 +222,7 @@ export class RpcService {
             this.step13RpcDiagnostics?.captureRequest(corr, payload);
 
             const publishRequest = () => {
+                if (obs.closed) return;
                 const publishPayload = JSON.stringify(payload);
                 const properties: IPublishPacket['properties'] = {
                     responseTopic: replyTopic,
@@ -237,11 +282,12 @@ export class RpcService {
         });
     }
 
-    private refreshAccessToken$(): Observable<RefreshTokenReply> {
+    private refreshAccessToken$(generation: number): Observable<RefreshTokenReply> {
         console.log('RpcService.refreshAccessToken$: refreshing access token');
 
         return this.refreshToken$().pipe(
             tap(reply => {
+                if (generation !== this.accessTokenService.authenticationGeneration) throw new StaleAuthenticationError();
                 console.log('RpcService.refreshAccessToken$: received new access token');
                 this.accessTokenService.setToken(reply.accessToken);
             })
@@ -249,8 +295,8 @@ export class RpcService {
     }
 
     private redirectToSignin(): void {
-        this.accessTokenService.clearToken();
-        this.refreshTokenService.clearToken();
+        if (this.accessTokenService.deferSignOutAuthenticationFailure?.()) return;
+        this.accessTokenService.clearSession();
 
         const returnUrl = this.router.url || '/';
         this.router.navigate(['/signin'], { queryParams: { returnUrl } });
@@ -264,7 +310,10 @@ export class RpcService {
         timeout = 5000
     ): Observable<R> {
 
+        const generation = this.accessTokenService.authenticationGeneration;
+        const isCurrent = () => generation === this.accessTokenService.authenticationGeneration;
         const sendWithCurrentAccessToken$ = () => {
+            if (!isCurrent()) return throwError(() => new StaleAuthenticationError());
             const token = this.accessTokenService.getCurrentToken();
 
             if (!token) {
@@ -286,24 +335,37 @@ export class RpcService {
         };
 
         return sendWithCurrentAccessToken$().pipe(
+            map(reply => {
+                if (!isCurrent()) throw new StaleAuthenticationError();
+                return reply;
+            }),
             catchError(err => {
+                if (!isCurrent()) return throwError(() => new StaleAuthenticationError());
                 if (err?.status !== HttpStatusCode.Unauthorized) {
                     return throwError(() => err);
                 }
 
                 console.warn('RpcService: access token missing/rejected; refreshing and retrying once');
 
-                return this.refreshAccessToken$().pipe(
-                    switchMap(() => sendWithCurrentAccessToken$()),
-                    catchError(refreshOrRetryErr => {
-                        console.warn(
-                            'RpcService: refresh/retry failed; redirecting to signin',
-                            refreshOrRetryErr
-                        );
-
+                // A failed refresh is an authentication failure. A successful
+                // refresh followed by a business/transport error is not.
+                return this.refreshAccessToken$(generation).pipe(
+                    catchError(refreshErr => {
+                        if (!isCurrent()) return throwError(() => new StaleAuthenticationError());
                         this.redirectToSignin();
-                        return throwError(() => refreshOrRetryErr);
-                    })
+                        return throwError(() => refreshErr);
+                    }),
+                    switchMap(() => sendWithCurrentAccessToken$().pipe(
+                        map(reply => {
+                            if (!isCurrent()) throw new StaleAuthenticationError();
+                            return reply;
+                        }),
+                        catchError(retryErr => {
+                            if (!isCurrent()) return throwError(() => new StaleAuthenticationError());
+                            if (retryErr?.status === HttpStatusCode.Unauthorized) this.redirectToSignin();
+                            return throwError(() => retryErr);
+                        })
+                    ))
                 );
             })
         );
@@ -361,19 +423,30 @@ export class RpcService {
     }
 
     refreshToken$(): Observable<RefreshTokenReply> {
-        return forkJoin({
-            cfg: this.configService.getConfig(),
-            client: this.mqtt.getConnection(),
-            refreshToken: this.refreshTokenService.getToken()
-        }).pipe(
-            switchMap(({ cfg, client, refreshToken }) => {
-                const username = this.accessTokenService.username ?? cfg.username;
-                const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
-                const payload = { function: 'refreshToken', args: new RefreshTokenRequest(username, refreshToken) };
-                const deserialize = ReplyHandler.getBufferAsObject as (buffer: Buffer) => RefreshTokenReply;
-                return this.rpcRequest<RefreshTokenReply>(client, Constants.reqTopic, replyTopic, payload, null, deserialize);
-            })
-        );
+        return defer(() => {
+            const generation = this.accessTokenService.authenticationGeneration;
+            const refreshToken = this.refreshTokenService.getCurrentToken();
+            const username = this.accessTokenService.username;
+            if (!refreshToken) return throwError(() => new Error('Missing refresh token'));
+            return forkJoin({
+                cfg: this.configService.getConfig(),
+                client: this.mqtt.getConnection()
+            }).pipe(
+                switchMap(({ cfg, client }) => {
+                    if (generation !== this.accessTokenService.authenticationGeneration) {
+                        return throwError(() => new StaleAuthenticationError());
+                    }
+                    const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
+                    const payload = { function: 'refreshToken', args: new RefreshTokenRequest(username ?? cfg.username, refreshToken) };
+                    return this.rpcRequest<RefreshTokenReply>(client, Constants.reqTopic, replyTopic, payload, null,
+                        ReplyHandler.getBufferAsObject<RefreshTokenReply>);
+                }),
+                map(reply => {
+                    if (generation !== this.accessTokenService.authenticationGeneration) throw new StaleAuthenticationError();
+                    return reply;
+                })
+            );
+        });
     }
 
     updateDiary$(diary: Diary): Observable<number> {
@@ -571,11 +644,12 @@ export class RpcService {
      * preserves any existing IMAGE reference.
      */
     updateFragment$(fragment: Fragment): Observable<number> {
-        return forkJoin({
+        return this.trackedFragmentRpc$(fragment.id, false, generation => forkJoin({
             cfg: this.configService.getConfig(),
             client: this.mqtt.getConnection()
         }).pipe(
             switchMap(({ cfg, client }) => {
+                if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
                 const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
                 const payload = { function: 'updateFragment', args: UpdateFragmentRequest.fromFragment(fragment) };
                 const deserialize = ReplyHandler.getBufferAsNumber
@@ -586,7 +660,7 @@ export class RpcService {
                     deserialize
                 );
             })
-        );
+        ));
     }
 
     /**
@@ -596,11 +670,12 @@ export class RpcService {
     updateImageFragment$(fragment: ImageFragment, imageId: number | null): Observable<number> {
         const request = UpdateImageFragmentRequest.fromImageFragment(fragment, imageId);
 
-        return forkJoin({
+        return this.trackedFragmentRpc$(fragment.id, false, generation => forkJoin({
             cfg: this.configService.getConfig(),
             client: this.mqtt.getConnection()
         }).pipe(
             switchMap(({ client }) => {
+                if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
                 const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
                 const payload = { function: 'updateFragment', args: request };
                 const deserialize = ReplyHandler.getBufferAsNumber;
@@ -611,15 +686,16 @@ export class RpcService {
                     deserialize
                 );
             })
-        );
+        ));
     }
 
     deleteFragment$(id: number): Observable<number> {
-        return forkJoin({
+        return this.trackedFragmentRpc$(id, false, generation => forkJoin({
             cfg: this.configService.getConfig(),
             client: this.mqtt.getConnection()
         }).pipe(
             switchMap(({ cfg, client }) => {
+                if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
                 const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
                 const payload = {
                     function: 'deleteFragment',
@@ -634,15 +710,16 @@ export class RpcService {
                     deserialize
                 );
             })
-        );
+        ));
     }
 
     lockFragment$(id: number): Observable<number> {
-        return forkJoin({
+        return this.trackedFragmentRpc$(id, true, generation => forkJoin({
             cfg: this.configService.getConfig(),
             client: this.mqtt.getConnection()
         }).pipe(
             switchMap(({ cfg, client }) => {
+                if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
                 const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
                 const payload = { function: 'lockFragment', args: LockFragmentRequest.fromId(id) };
                 const deserialize = ReplyHandler.getBufferAsNumber
@@ -654,15 +731,16 @@ export class RpcService {
                     deserialize
                 );
             })
-        );
+        ));
     }
 
-    unlockFragment$(id: number): Observable<number> {
-        return forkJoin({
+    unlockFragment$(id: number, sessionCleanup = false): Observable<number> {
+        return this.trackedFragmentRpc$(id, false, generation => forkJoin({
             cfg: this.configService.getConfig(),
             client: this.mqtt.getConnection()
         }).pipe(
             switchMap(({ cfg, client }) => {
+                if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
                 const replyTopic = Constants.replyTopic(this.mqtt.getClientId());
                 const payload = { function: 'unlockFragment', args: UnlockFragmentRequest.fromId(id) };
                 const deserialize = ReplyHandler.getBufferAsNumber
@@ -672,21 +750,32 @@ export class RpcService {
                     replyTopic,
                     payload,
                     deserialize
-                );
+                ).pipe(catchError(err => {
+                    // UnlockFragment returns 409 only when the lock is owned by
+                    // a different user/session. Do not change that lock.
+                    if (sessionCleanup && generation === this.fragmentLockGeneration &&
+                        err instanceof RpcError && err.status === HttpStatusCode.Conflict) {
+                        return from([id]);
+                    }
+                    return throwError(() => err);
+                }));
             })
-        );
+        ));
     }
 
     updateImageLink$(fragment: ImageFragment, intent: { set: string } | { clear: true }): Observable<number> {
         const request = new UpdateImageLinkRequest(fragment, intent);
-        return forkJoin({ cfg: this.configService.getConfig(), client: this.mqtt.getConnection() }).pipe(
-            switchMap(({ client }) => this.authorisedRpcRequest<number>(
+        return this.trackedFragmentRpc$(fragment.id, false, generation => forkJoin({ cfg: this.configService.getConfig(), client: this.mqtt.getConnection() }).pipe(
+            switchMap(({ client }) => {
+                if (generation !== this.fragmentLockGeneration) throw new StaleAuthenticationError();
+                return this.authorisedRpcRequest<number>(
                 client,
                 Constants.replyTopic(this.mqtt.getClientId()),
                 { function: 'updateFragment', args: request },
                 ReplyHandler.getBufferAsNumber
-            ))
-        );
+            );
+            })
+        ));
     }
 
     updateMarquee$(marquee: Marquee): Observable<Marquee> {

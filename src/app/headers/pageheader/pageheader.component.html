@@ -1,8 +1,14 @@
 <mat-toolbar class="header">
   <div class="shell-inner">
-    <button mat-icon-button class="menu shell-action" title="Menu" aria-label="Open page menu">
+    <button mat-icon-button class="menu shell-action" title="Menu" aria-label="Open page menu" #menuButton [matMenuTriggerFor]="applicationMenu">
       <mat-icon>menu</mat-icon>
     </button>
+    <mat-menu #applicationMenu="matMenu">
+      <button mat-menu-item (click)="onSignOut()">
+        <mat-icon>logout</mat-icon>
+        <span>Sign out</span>
+      </button>
+    </mat-menu>
     <span class="shell-title">{{title}}</span>
 
     <div class="header-actions" role="group" aria-label="Page editing actions">

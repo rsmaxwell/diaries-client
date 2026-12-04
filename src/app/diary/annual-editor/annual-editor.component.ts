@@ -16,6 +16,7 @@ import { LiveObjectListService } from '../../mqtt/live.object.list.service';
 import { RpcService } from '../../mqtt/rpc.service';
 import { FragmentLockService } from '../../fragment/fragment-lock.service';
 import { FragmentReorderService } from '../../fragment/fragment-reorder.service';
+import { EditorSignOutService } from '../../user/signout/editor-sign-out.service';
 import { AlertService } from '../../alerts/alert.service';
 
 /** Year-owned editorial material; deliberately distinct from Page/Marquee editing. */
@@ -50,6 +51,85 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
   private originalEditHtml = '';
   private pendingGroupRefresh = false;
   private leaving = false;
+  private editLockHeld = false;
+  signOutSuspended = false;
+  private unregisterSignOut?: () => void;
+  private originalEditFragment: Fragment | null = null;
+  contextConflict = false;
+  private deferredDiaryChange = false;
+
+  private get preserveContext(): boolean {
+    return this.signOutSuspended || this.busy || this.hasUnsavedEditsForSignOut();
+  }
+
+  private applyDiaryChange(): void {
+    this.deferredDiaryChange = false;
+    this.contextConflict = false;
+    this.yearManuallySelected = false;
+    this.datedFragments = [];
+    this.year = new Date().getFullYear();
+    this.subscribeToDatedFragments();
+    void this.requestGroupRefresh();
+  }
+
+  discardNewDraft(): void {
+    if (this.signOutSuspended || this.busy || this.editingId !== null) return;
+    this.newText = '';
+    this.newImageId = null;
+    this.newImageLinkUrl = '';
+    if (this.deferredDiaryChange) this.applyDiaryChange();
+  }
+
+  private hasNewText(): boolean {
+    return !/^(?:\s|<p><br\s*\/?><\/p>|<p><\/p>)*$/i.test(this.newText ?? '');
+  }
+
+  hasNewDraft(): boolean {
+    return this.hasNewText() || this.newImageId !== null || !!this.newImageLinkUrl.trim();
+  }
+
+  hasUnsavedEditsForSignOut(): boolean {
+    const original = this.originalEditFragment;
+    return this.hasNewDraft() || (this.editingId !== null && (!original ||
+      (original.type === 'IMAGE' ? this.editImageLinkUrl.trim() !== (original.imageLinkUrl ?? '') : !this.isTextUnchanged())));
+  }
+
+  private async saveForSignOut(): Promise<void> {
+    if (this.pendingGroupRefresh || this.contextConflict) throw new Error('Annual editing context changed; review the draft before signing out');
+    if (this.hasNewDraft() && (this.newType === 'IMAGE' ? this.hasNewText() :
+      this.newImageId !== null || !!this.newImageLinkUrl.trim())) {
+      throw new Error('Annual draft contains content for a different fragment type');
+    }
+    if (this.editingId !== null) {
+      const original = this.originalEditFragment;
+      if (!original || !await this.save(original, true)) throw new Error('Annual edit could not be saved');
+    }
+    if (this.hasNewDraft() && !await this.add(true)) throw new Error('Annual draft could not be saved');
+  }
+  private idleWaiters: (() => void)[] = [];
+
+  suspendForSignOut(): void {
+    this.signOutSuspended = true;
+  }
+
+  async settleForSignOut(): Promise<void> {
+    while (this.busy) await new Promise<void>(resolve => this.idleWaiters.push(resolve));
+  }
+
+  async releaseLocksForSignOut(): Promise<void> {
+    if (!this.signOutSuspended) throw new Error('Annual editor must be suspended first');
+    await this.settleForSignOut();
+    if (this.editingId === null || !this.editLockHeld) return;
+    const id = this.editingId;
+    if (!await this.locks.unlockFragment(id, 'annual sign out'))
+      throw new Error(`Unable to release annual Fragment ${id} lock`);
+    this.editLockHeld = false;
+  }
+
+  resumeAfterSignOut(): void {
+    this.signOutSuspended = false;
+    // Keep the buffer open. Save reacquires a released lock before writing.
+  }
   busy = false;
   saveError: string | null = null;
   reorderInFlight = false;
@@ -62,35 +142,47 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
     private rpc: RpcService,
     private locks: FragmentLockService,
     private alerts: AlertService,
-    private reorder: FragmentReorderService
-  ) {}
+    private reorder: FragmentReorderService,
+    signOut?: EditorSignOutService
+  ) {
+    this.unregisterSignOut = signOut?.register({
+      freeze: () => this.suspendForSignOut(),
+      settle: () => this.settleForSignOut(),
+      hasUnsavedEdits: () => this.hasUnsavedEditsForSignOut(),
+      save: () => this.saveForSignOut(),
+      releaseLocks: () => this.releaseLocksForSignOut(),
+      resume: () => this.resumeAfterSignOut()
+    });
+  }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['diaryId']) {
-      this.yearManuallySelected = false;
-      this.datedFragments = [];
-      this.year = new Date().getFullYear();
-      this.subscribeToDatedFragments();
-      void this.requestGroupRefresh();
+      if (this.preserveContext) {
+        this.deferredDiaryChange = true;
+        this.contextConflict = true;
+        return;
+      }
+      this.applyDiaryChange();
     } else if (changes['pages']) {
       this.initialiseYearFromDated();
     }
   }
 
   changeYear(): void {
+    if (this.signOutSuspended) return;
     this.yearManuallySelected = true;
     this.changeGroup();
   }
 
   changeGroup(): void {
-    if (this.busy || this.editingId !== null) return;
+    if (this.signOutSuspended || this.busy || this.editingId !== null || this.hasNewDraft()) return;
     void this.requestGroupRefresh();
   }
 
   /** A diary switch can arrive through @Input even while the editor is locked. */
   private async requestGroupRefresh(): Promise<void> {
     if (this.leaving) return;
-    if (this.busy) {
+    if (this.busy || this.signOutSuspended) {
       this.pendingGroupRefresh = true;
       return;
     }
@@ -107,7 +199,8 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
 
   private finishOperation(): void {
     this.busy = false;
-    if (this.pendingGroupRefresh && !this.leaving) void this.requestGroupRefresh();
+    for (const resolve of this.idleWaiters.splice(0)) resolve();
+    if (this.pendingGroupRefresh && !this.leaving && !this.signOutSuspended) void this.requestGroupRefresh();
   }
 
   onEditQuillCreated(editor: Quill): void {
@@ -155,7 +248,7 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
   }
 
   private initialiseYearFromDated(): void {
-    if (this.yearManuallySelected || this.editingId !== null || this.busy) return;
+    if (this.hasNewDraft() || this.deferredDiaryChange || this.signOutSuspended || this.yearManuallySelected || this.editingId !== null || this.busy) return;
     const pageIds = new Set(this.pages.filter(p => p.diaryId === this.diaryId).map(p => p.id));
     const dates = this.datedFragments.filter(f =>
       (f.placement === 'DATED' || !f.placement) &&
@@ -175,7 +268,9 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
     this.fragments = [];
     if (!Number.isSafeInteger(this.diaryId) || this.diaryId <= 0 ||
         !Number.isSafeInteger(this.year) || this.year < 1 || this.year > 9999) return;
-    const filter = annualTopicFilter(this.year, this.placement);
+    const year = this.year;
+    const placement = this.placement;
+    const filter = annualTopicFilter(year, placement);
     from(this.mqtt.getConnection()).pipe(
       switchMap(client => this.liveLists.subscribeToTopicTree$<Fragment>(
         client, [filter], buf => JSON.parse(buf.toString()) as Fragment
@@ -183,13 +278,31 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
       takeUntil(this.activeSubscription),
       takeUntil(this.destroyed)
     ).subscribe({
-      next: items => this.fragments = orderedAnnualFragments(items, this.year, this.placement),
+      next: items => this.acceptGroup(items, year, placement),
       error: err => this.alerts.error(err instanceof Error ? err.message : String(err))
     });
   }
 
-  async add(): Promise<void> {
-    if (this.busy || this.editingId !== null) return;
+  private acceptGroup(items: Fragment[], year: number, placement: AnnualPlacement): void {
+    const next = orderedAnnualFragments(items, year, placement);
+    const original = this.originalEditFragment;
+    if (this.editingId !== null && original && !this.busy) {
+      const current = next.find(f => f.id === original.id);
+      if (!current || current.version !== original.version || current.type !== original.type ||
+          current.text !== original.text || current.imageLinkUrl !== original.imageLinkUrl) {
+        this.contextConflict = true;
+        this.saveError = 'The annual fragment changed on the server. Copy your edits before cancelling.';
+        // Preserve the row and its editor even if the retained object was removed.
+        this.fragments = next.filter(f => f.id !== original.id).concat(original)
+          .sort((a, b) => a.sequence - b.sequence || a.id - b.id);
+        return;
+      }
+    }
+    if (!this.contextConflict) this.fragments = next;
+  }
+
+  async add(forSignOut = false): Promise<boolean> {
+    if (this.contextConflict || (this.signOutSuspended && !forSignOut) || this.busy || this.editingId !== null) return false;
     this.busy = true;
     try {
       const last = this.fragments[this.fragments.length - 1];
@@ -206,12 +319,13 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
       this.newText = '';
       this.newImageId = null;
       this.newImageLinkUrl = '';
-    } catch (err) { this.alerts.error(err instanceof Error ? err.message : String(err)); }
+      return true;
+    } catch (err) { this.alerts.error(err instanceof Error ? err.message : String(err)); return false; }
     finally { this.finishOperation(); }
   }
 
   async beginEdit(fragment: Fragment): Promise<void> {
-    if (this.busy || this.editingId !== null) return;
+    if (this.signOutSuspended || this.busy || this.editingId !== null) return;
     this.busy = true;
     try {
       if (await this.locks.lockFragmentForEdit(fragment.id)) {
@@ -221,7 +335,9 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
           return;
         }
         this.saveError = null;
+        this.editLockHeld = true;
         this.editingId = fragment.id;
+        this.originalEditFragment = { ...fragment };
         this.originalEditHtml = fragment.text ?? '';
         this.editText = this.originalEditHtml;
         this.editQuill = null;
@@ -230,11 +346,17 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
     } finally { this.finishOperation(); }
   }
 
-  async save(fragment: Fragment): Promise<void> {
-    if (this.busy || this.editingId !== fragment.id) return;
+  async save(fragment: Fragment, forSignOut = false): Promise<boolean> {
+    if (this.contextConflict || (this.signOutSuspended && !forSignOut) || this.busy || this.editingId !== fragment.id) return false;
+    fragment = this.originalEditFragment ?? fragment;
     this.busy = true;
     this.saveError = null;
     try {
+      if (!this.editLockHeld) {
+        if (!await this.locks.lockFragmentForEdit(fragment.id))
+          throw new Error('Unable to reacquire annual Fragment lock');
+        this.editLockHeld = true;
+      }
       if (fragment.type === 'IMAGE') {
         const requestedLink = this.editImageLinkUrl.trim();
         const existingLink = fragment.imageLinkUrl ?? '';
@@ -255,35 +377,45 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
           throw new Error('Unable to release annual Fragment lock');
         }
       }
+      this.editLockHeld = false;
       this.editingId = null;
       this.editQuill = null;
+      return true;
     } catch (err) {
       this.saveError = `Unable to save fragment ${fragment.id}: ${err instanceof Error ? err.message : String(err)}. Your changes have not been saved.`;
       this.alerts.error(this.saveError);
       // Keep the buffer for retry while mounted; a destroyed editor must release its lock.
-      if (this.leaving && this.editingId !== null) {
-        if (await this.locks.unlockFragment(this.editingId, 'failed annual save after navigation'))
+      if (this.leaving && this.editingId !== null && this.editLockHeld) {
+        if (await this.locks.unlockFragment(this.editingId, 'failed annual save after navigation')) {
+          this.editLockHeld = false;
           this.editingId = null;
+        }
         else this.alerts.error('Unable to release annual Fragment lock on navigation');
       }
+      return false;
     } finally { this.finishOperation(); }
   }
 
   async cancel(): Promise<void> {
-    if (this.busy || this.editingId === null) return;
+    if (this.signOutSuspended || this.busy || this.editingId === null) return;
     this.busy = true;
     try {
-      if (await this.locks.unlockFragment(this.editingId, 'cancel annual edit')) {
+      if (!this.editLockHeld || await this.locks.unlockFragment(this.editingId, 'cancel annual edit')) {
+        this.editLockHeld = false;
         this.editingId = null;
         this.editQuill = null;
         this.saveError = null;
+        if (!this.deferredDiaryChange) {
+          if (this.contextConflict) this.subscribeToGroup();
+          this.contextConflict = false;
+        } else if (!this.hasNewDraft()) this.applyDiaryChange();
       }
       else this.alerts.error('Unable to release annual Fragment lock');
     } finally { this.finishOperation(); }
   }
 
   async delete(fragment: Fragment): Promise<void> {
-    if (this.busy || this.editingId !== null || !confirm(`Delete annual Fragment ${fragment.id}?`)) return;
+    if (this.signOutSuspended || this.busy || this.editingId !== null || !confirm(`Delete annual Fragment ${fragment.id}?`)) return;
     this.busy = true;
     let acquired = false;
     try {
@@ -300,7 +432,7 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
 
   /** Reorder within the selected calendar year and section only. */
   async drop(event: CdkDragDrop<Fragment[]>): Promise<void> {
-    if (this.busy || this.editingId !== null) return;
+    if (this.signOutSuspended || this.busy || this.editingId !== null) return;
     const plan = this.reorder.plan(this.fragments, event.previousIndex, event.currentIndex);
     if (!plan) return;
 
@@ -319,6 +451,7 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.unregisterSignOut?.();
     for (const stop of this.imageInsertionGuards.values()) stop();
     this.imageInsertionGuards.clear();
     this.leaving = true;
@@ -328,7 +461,7 @@ export class AnnualEditorComponent implements OnChanges, OnDestroy {
     this.datedSubscription.complete();
     this.destroyed.next();
     this.destroyed.complete();
-    if (this.editingId !== null && !this.busy) {
+    if (this.editingId !== null && this.editLockHeld && !this.busy) {
       // Best effort on navigation; never race a save RPC with an unlock.
       void this.locks.unlockFragment(this.editingId, 'leave annual editor').then(unlocked => {
         if (!unlocked) this.alerts.error('Unable to release annual Fragment lock on navigation');

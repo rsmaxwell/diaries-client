@@ -1,6 +1,8 @@
 import { Buffer } from 'buffer';
 import { firstValueFrom } from 'rxjs';
 import { AddFragmentRequest, AddImageFragmentRequest, ImageFragment } from '../model/fragment';
+import { FragmentLockService } from '../fragment/fragment-lock.service';
+import { EditorSignOutService } from '../user/signout/editor-sign-out.service';
 import { RpcError, RpcService } from './rpc.service';
 
 describe('ImageFragment RPC contract', () => {
@@ -12,6 +14,8 @@ describe('ImageFragment RPC contract', () => {
   let replyPayload: unknown;
   let accessToken: string;
   let router: any;
+  let unlockStatuses: number[];
+  let generation: number;
 
   const imageReply = (): ImageFragment => ({
     id: 84,
@@ -29,6 +33,8 @@ describe('ImageFragment RPC contract', () => {
 
   beforeEach(async () => {
     published = [];
+    unlockStatuses = [];
+    generation = 1;
     replyStatus = { code: 200, message: 'OK' };
     replyPayload = imageReply();
     accessToken = 'access-1';
@@ -45,6 +51,10 @@ describe('ImageFragment RPC contract', () => {
 
         let status = replyStatus;
         let body = replyPayload;
+        if (parsed.function === 'unlockFragment' && unlockStatuses.length) {
+          const code = unlockStatuses.shift()!;
+          status = { code, message: `synthetic ${code}` };
+        }
         if (parsed.function === 'refreshToken') {
           status = { code: 200, message: 'OK' };
           body = { accessToken: 'access-2' };
@@ -67,12 +77,13 @@ describe('ImageFragment RPC contract', () => {
       { getConnection: () => Promise.resolve(client), getClientId: () => 'image-fragment-client' } as any,
       { getConfig: () => Promise.resolve({ baseUrl: 'http://localhost/diaries/', username: 'editor' }) } as any,
       {
+        get authenticationGeneration() { return generation; },
         getCurrentToken: () => accessToken,
         setToken: (token: string) => { accessToken = token; },
-        clearToken: () => { accessToken = ''; },
+        clearSession: () => { accessToken = ''; generation++; },
         username: 'editor'
       } as any,
-      { getToken: () => Promise.resolve('refresh-token'), clearToken: () => {} } as any,
+      { getCurrentToken: () => 'refresh-token', clearToken: () => {} } as any,
       router
     );
 
@@ -277,6 +288,66 @@ describe('ImageFragment RPC contract', () => {
     expect(Object.hasOwn(published[0].payload.args, 'marqueeId')).toBeFalse();
     expect(Object.hasOwn(published[0].payload.args, 'pageId')).toBeFalse();
     expect(Object.hasOwn(published[0].payload.args, 'type')).toBeFalse();
+  });
+
+  function coordinator(): EditorSignOutService {
+    const locks = new FragmentLockService(service, {
+      error: jasmine.createSpy('error'), info: jasmine.createSpy('info')
+    } as any);
+    return new EditorSignOutService(locks);
+  }
+
+  it('waits for an outstanding acquisition before completing session cleanup', async () => {
+    replyPayload = 84;
+    const acquiring = firstValueFrom(service.lockFragment$(84));
+    const end = jasmine.createSpy('endSession');
+    const result = coordinator().signOut(async () => 'cancel', end);
+    expect(end).not.toHaveBeenCalled();
+    await acquiring;
+    expect(await result).toBe('signed-out');
+    expect(published.map(item => item.payload.function)).toEqual(['lockFragment', 'unlockFragment']);
+    expect(service.sessionFragmentLockIds()).toEqual([]);
+    expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles another session owning a lock after a successful refresh and retry', async () => {
+    replyPayload = 84;
+    await firstValueFrom(service.lockFragment$(84));
+    unlockStatuses = [401, 409];
+    const end = jasmine.createSpy('endSession');
+    expect(await coordinator().signOut(async () => 'cancel', end)).toBe('signed-out');
+    expect(published.map(item => item.payload.function)).toEqual([
+      'lockFragment', 'unlockFragment', 'refreshToken', 'unlockFragment'
+    ]);
+    expect(service.sessionFragmentLockIds()).toEqual([]);
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(accessToken).toBe('access-2');
+    expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the lock and prevents teardown when cleanup retry fails after refreshing', async () => {
+    replyPayload = 84;
+    await firstValueFrom(service.lockFragment$(84));
+    unlockStatuses = [401, 500];
+    const end = jasmine.createSpy('endSession');
+    const signOut = coordinator();
+    await expectAsync(signOut.signOut(async () => 'cancel', end)).toBeRejected();
+    expect(service.sessionFragmentLockIds()).toEqual([84]);
+    expect(end).not.toHaveBeenCalled();
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(accessToken).toBe('access-2');
+    unlockStatuses = [200];
+    expect(await signOut.signOut(async () => 'cancel', end)).toBe('signed-out');
+    expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not treat ownership conflict as success for ordinary unlock requests', async () => {
+    replyPayload = 84;
+    await firstValueFrom(service.lockFragment$(84));
+    unlockStatuses = [409];
+    await expectAsync(firstValueFrom(service.unlockFragment$(84))).toBeRejectedWith(jasmine.any(RpcError));
+    expect(service.sessionFragmentLockIds()).toEqual([84]);
+    expect(router.navigate).not.toHaveBeenCalled();
   });
 
 });

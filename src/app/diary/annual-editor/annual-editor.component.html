@@ -4,24 +4,27 @@
   <p>Preambles appear before the year's dated entries; epilogues appear afterwards.</p>
   <div>
     <label>Year <input type="number" min="1" max="9999" step="1" [(ngModel)]="year"
-      (change)="changeYear()" [disabled]="busy || editingId !== null" /></label>
+      (change)="changeYear()" [disabled]="signOutSuspended || busy || editingId !== null || hasNewDraft()" /></label>
     <label>Section <select [(ngModel)]="placement" (change)="changeGroup()"
-      [disabled]="busy || editingId !== null">
+      [disabled]="signOutSuspended || busy || editingId !== null || hasNewDraft()">
       <option value="PREAMBLE">Preamble</option>
       <option value="EPILOGUE">Epilogue</option>
     </select></label>
   </div>
+  @if (contextConflict) {
+    <p role="alert">The annual editing context changed. Your draft is preserved. Copy your edits before cancelling or discarding the draft.</p>
+  }
   @if (reorderInFlight) {
     <p class="reorder-status" role="status" aria-live="polite">Saving the new fragment order…</p>
   }
   <ol class="fragment-list" aria-label="Annual Fragments" cdkDropList
-    [cdkDropListData]="fragments" [cdkDropListDisabled]="busy || editingId !== null"
+    [cdkDropListData]="fragments" [cdkDropListDisabled]="signOutSuspended || busy || editingId !== null"
     (cdkDropListDropped)="drop($event)">
     @for (fragment of fragments; track fragment.id) {
       <li class="fragment-item" cdkDrag cdkDragLockAxis="y" [cdkDragData]="fragment"
-        [cdkDragDisabled]="busy || editingId !== null">
+        [cdkDragDisabled]="signOutSuspended || busy || editingId !== null">
         <button type="button" class="drag-handle" cdkDragHandle
-          [disabled]="busy || editingId !== null"
+          [disabled]="signOutSuspended || busy || editingId !== null"
           [attr.aria-label]="'Drag to reorder fragment ' + fragment.id"
           [title]="'Drag to reorder fragment ' + fragment.id">
           <span aria-hidden="true">⠿</span>
@@ -37,10 +40,10 @@
             @if (fragment.type === 'IMAGE') {
               <label for="annual-edit-image-link">Optional image link</label>
               <input id="annual-edit-image-link" type="url" [(ngModel)]="editImageLinkUrl"
-                [disabled]="busy" aria-label="Edit annual Image link" />
+                [disabled]="signOutSuspended || busy" aria-label="Edit annual Image link" />
             } @else {
               <label for="annual-edit-text">Editorial text</label>
-              <quill-editor id="annual-edit-text" [(ngModel)]="editText" format="html" [modules]="editorModules" [readOnly]="busy" (onEditorCreated)="onEditQuillCreated($event)" aria-label="Edit annual editorial text"></quill-editor>
+              <quill-editor id="annual-edit-text" [(ngModel)]="editText" format="html" [modules]="editorModules" [readOnly]="signOutSuspended || busy" (onEditorCreated)="onEditQuillCreated($event)" aria-label="Edit annual editorial text"></quill-editor>
             }
             @if (fragment.type === 'TEXT') {
               <p class="html-count" [class.over-limit]="(editText || '').length > maxHtmlLength">
@@ -49,18 +52,18 @@
             }
             @if (saveError) { <p class="save-error" role="alert">{{ saveError }}</p> }
             @if (busy) { <p role="status">Saving…</p> }
-            <button type="button" [disabled]="busy || (fragment.type === 'TEXT' && (editText || '').length > maxHtmlLength)" (click)="save(fragment)">Save</button>
-            <button type="button" [disabled]="busy" (click)="cancel()">Cancel</button>
+            <button type="button" [disabled]="contextConflict || signOutSuspended || busy || (fragment.type === 'TEXT' && (editText || '').length > maxHtmlLength)" (click)="save(fragment)">Save</button>
+            <button type="button" [disabled]="signOutSuspended || busy" (click)="cancel()">Cancel</button>
           } @else {
             @if (fragment.type === 'IMAGE') {
               <span>Image caption and alternative text are managed in the Image Catalogue.</span>
               @if (fragment.imageLinkUrl) { <span> Link: {{ fragment.imageLinkUrl }}</span> }
-              <button type="button" [disabled]="busy || editingId !== null" (click)="beginEdit(fragment)">Edit image link</button>
+              <button type="button" [disabled]="signOutSuspended || busy || editingId !== null" (click)="beginEdit(fragment)">Edit image link</button>
             } @else {
               <div class="annual-editor-preview" [annualQuillPreview]="fragment.text"></div>
-              <button type="button" [disabled]="busy || editingId !== null" (click)="beginEdit(fragment)">Edit text</button>
+              <button type="button" [disabled]="signOutSuspended || busy || editingId !== null" (click)="beginEdit(fragment)">Edit text</button>
             }
-            <button type="button" [disabled]="busy || editingId !== null" (click)="delete(fragment)">Delete</button>
+            <button type="button" [disabled]="signOutSuspended || busy || editingId !== null" (click)="delete(fragment)">Delete</button>
           }
         </article>
         <div *cdkDragPreview class="fragment-drag-preview">Fragment {{ fragment.id }} — {{ placement }}</div>
@@ -70,7 +73,7 @@
       <li class="empty-state">No {{ placement.toLowerCase() }} Fragments for this calendar year.</li>
     }
   </ol>
-  <fieldset [disabled]="busy || editingId !== null">
+  <fieldset [disabled]="signOutSuspended || busy || editingId !== null">
     <legend>Add annual Fragment</legend>
     <label>Type <select [(ngModel)]="newType">
       <option value="TEXT">Text</option><option value="IMAGE">Image</option>
@@ -81,11 +84,12 @@
     }
     @if (newType === 'TEXT') {
       <label for="annual-new-text">Editorial text</label>
-      <quill-editor id="annual-new-text" [(ngModel)]="newText" format="html" [modules]="editorModules" [readOnly]="busy" (onEditorCreated)="onQuillCreated($event)" aria-label="New annual editorial text"></quill-editor>
+      <quill-editor id="annual-new-text" [(ngModel)]="newText" format="html" [modules]="editorModules" [readOnly]="signOutSuspended || busy" (onEditorCreated)="onQuillCreated($event)" aria-label="New annual editorial text"></quill-editor>
       <p class="html-count" [class.over-limit]="(newText || '').length > maxHtmlLength">
         HTML: {{ (newText || '').length }} / {{ maxHtmlLength }} characters
       </p>
     }
-    <button type="button" [disabled]="newType === 'TEXT' && (newText || '').length > maxHtmlLength" (click)="add()">Add {{ newType }} Fragment</button>
+    <button type="button" [disabled]="contextConflict || newType === 'TEXT' && (newText || '').length > maxHtmlLength" (click)="add()">Add {{ newType }} Fragment</button>
+    <button type="button" [disabled]="!hasNewDraft()" (click)="discardNewDraft()">Discard new draft</button>
   </fieldset>
 </section>

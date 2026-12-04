@@ -1,8 +1,9 @@
+import { EditorSignOutService } from '../../user/signout/editor-sign-out.service';
 import { Component, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ModelContext } from '../../model/model-context';
 import { EditLockInfo, Fragment } from '../../model/fragment';
-import { auditTime, combineLatest, distinctUntilChanged, firstValueFrom, from, Subject, take, takeUntil } from 'rxjs';
+import { auditTime, combineLatest, distinctUntilChanged, firstValueFrom, from, Subject, take, takeUntil, throwIfEmpty } from 'rxjs';
 import { QuillModule } from 'ngx-quill';
 import { FormControl, FormGroup, FormsModule, ReactiveFormsModule } from '@angular/forms';
 import { RpcError, RpcService } from '../../mqtt/rpc.service';
@@ -63,12 +64,18 @@ export class TextPanelComponent implements OnInit, OnDestroy {
   isDateValid = false;
   saveInFlight = false;
   saveError: string | null = null;
+  retainedEditConflict = false;
   private saveFragmentIdInFlight: number | null = null;
   private destroyed = false;
   private destroy$ = new Subject<void>();
   // Serialize lock/unlock RPCs per Fragment. Undo, re-edit and navigation can
   // otherwise overtake an outstanding request and leave a lock stranded.
   private lockOperations = new Map<number, { kind: 'lock' | 'unlock'; promise: Promise<void> }>();
+  private readonly failedUnlocks = new Set<number>();
+  private lockReconciliationSuspended = false;
+  signOutFrozen = false;
+  private unregisterSignOut?: () => void;
+  private readonly pendingSaves = new Set<Promise<boolean>>();
   private failedLockForFragmentId: number | null = null;
   private datePickerOpen = false;
   private quill?: Quill;
@@ -90,8 +97,45 @@ export class TextPanelComponent implements OnInit, OnDestroy {
     private refreshTokenService: RefreshTokenService,
     private router: Router,
     private fragmentLockService: FragmentLockService,
-    private configService: ConfigService
-  ) { }
+    private configService: ConfigService,
+    private signOutService?: EditorSignOutService
+  ) {
+    this.unregisterSignOut = this.signOutService?.register({
+      freeze: () => {
+        this.signOutFrozen = true;
+        this.suspendLockReconciliation();
+        this.picker?.close();
+        this.updateEditorReadOnlyState();
+      },
+      settle: () => this.settleForSignOut(),
+      hasUnsavedEdits: () => this.hasEdits,
+      save: () => this.saveForSignOut(),
+      releaseLocks: () => this.releaseLocksForSignOut(),
+      resume: () => {
+        this.signOutFrozen = false;
+        this.updateEditorReadOnlyState();
+        this.resumeLockReconciliation();
+      }
+    });
+  }
+
+  private async settleForSignOut(): Promise<void> {
+    while (this.pendingSaves.size || this.lockOperations.size) {
+      await Promise.all([...this.pendingSaves, ...[...this.lockOperations.values()].map(op => op.promise)]);
+    }
+  }
+
+  private async saveForSignOut(): Promise<void> {
+    await this.settleForSignOut();
+    const id = this.fragment?.id;
+    if (!this.hasEdits) return;
+    if (this.retainedEditConflict) throw new Error('Transcription changed on the server; preserve your draft before reloading the fragment');
+    if (id == null || this.isLockedByOther) throw new Error('Cannot save transcription without its lock');
+    if (!this.isLockedByMe) await this.lockCurrentFragmentForBodyEdit(id);
+    if (this.fragment?.id !== id || !this.isLockedByMe || !await this.onSave(true)) {
+      throw new Error('Unable to save transcription before sign out');
+    }
+  }
 
 
   // ---------------------------------------------------------------------------
@@ -140,6 +184,30 @@ export class TextPanelComponent implements OnInit, OnDestroy {
           diary.name
         );
         const legacyImageBaseChanged = this.legacyImageBaseUrl !== nextLegacyImageBaseUrl;
+
+        // A retained notification is not permission to replace a local draft
+        // or rebase it onto a newer server version. Keep the edit baseline and
+        // local date, but observe the latest lock ownership for safety.
+        if (!switchingFragment && fragment && this.fragment) {
+          const local = this.fragment;
+          if (this.saveFragmentIdInFlight === local.id && fragment.version < local.version) {
+            // An old retained snapshot may precede the outstanding save ACK.
+            return;
+          }
+          if (this.hasEdits || this.retainedEditConflict) {
+            const changed = fragment.version !== local.version ||
+              fragment.text !== local.text || fragment.sequence !== local.sequence ||
+              (fragment.year || 0) !== this.originalYear ||
+              (fragment.month || 0) !== this.originalMonth ||
+              (fragment.day || 0) !== this.originalDay || legacyImageBaseChanged;
+            if (changed) this.retainedEditConflict = true;
+            this.fragment = { ...local, lock: fragment.lock };
+            this.currentFragment = this.fragment;
+            this.updateEditorReadOnlyState();
+            if (this.hasEdits) this.reconcileFragmentLock();
+            return;
+          }
+        }
         this.legacyImageBaseUrl = nextLegacyImageBaseUrl;
 
         const leaving = this.fragment;
@@ -159,7 +227,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
         }
 
         // Track current fragment after any switch logic
-        this.currentFragment = fragment;
+        this.currentFragment = fragment ? { ...fragment } : null;
 
         // Capture previous server text before we overwrite this.fragment
         const prevServerText = this.fragment?.text ?? '';
@@ -167,10 +235,11 @@ export class TextPanelComponent implements OnInit, OnDestroy {
         const nextEditorText = resolveLegacyFragmentHtml(nextServerText, this.legacyImageBaseUrl);
 
         // now update fragment reference
-        this.fragment = fragment;
+        this.fragment = this.currentFragment;
 
         if (switchingFragment) {
           this.saveError = null;
+          this.retainedEditConflict = false;
           this.datePickerOpen = false;
           this.failedLockForFragmentId = null;
         }
@@ -227,6 +296,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
     console.log(`TextPanelComponent.ngOnDestroy`);
 
     this.destroyed = true;
+    this.unregisterSignOut?.();
     this.stopImageInsertionGuard?.();
     this.stopImageInsertionGuard = undefined;
     if (this.fragment?.id !== this.saveFragmentIdInFlight) {
@@ -309,7 +379,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
   // ---------------------------------------------------------------------------
 
   async editDate(): Promise<void> {
-    if (!this.fragment || this.isLockedByOther) return;
+    if (this.signOutFrozen || !this.fragment || this.isLockedByOther) return;
 
     const fragmentId = this.fragment.id;
     this.datePickerOpen = true;
@@ -324,7 +394,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
       await pending.promise;
     }
 
-    if (this.destroyed || this.fragment?.id !== fragmentId || !this.isLockedByMe) {
+    if (this.signOutFrozen || this.destroyed || this.fragment?.id !== fragmentId || !this.isLockedByMe) {
       this.datePickerOpen = false;
       this.reconcileFragmentLock();
       return;
@@ -337,7 +407,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
   onDateSelected(event: MatDatepickerInputEvent<Date>): void {
     const newDate = event.value;
 
-    if (!this.fragment || !newDate) {
+    if (this.signOutFrozen || !this.fragment || !newDate) {
       return;
     }
 
@@ -386,7 +456,9 @@ export class TextPanelComponent implements OnInit, OnDestroy {
   // Saving
   // ---------------------------------------------------------------------------
 
-  onSave(): void {
+  onSave(forSignOut = false): Promise<boolean> {
+    if (this.signOutFrozen && !forSignOut) return Promise.resolve(false);
+    if (this.retainedEditConflict) return Promise.resolve(false);
 
     console.log('TextPanelComponent.onSave', {
       fragmentId: this.fragment?.id,
@@ -394,7 +466,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
     });
 
     if (!this.fragment || this.saveInFlight || !this.hasEdits || !this.isLockedByMe
-        || this.isLockedByOther || this.lockOperations.has(this.fragment.id)) return;
+        || this.isLockedByOther || this.lockOperations.has(this.fragment.id)) return Promise.resolve(false);
 
     this.saveError = null;
     const currentEditorBody = this.form.get('body')!.value as string;
@@ -454,75 +526,83 @@ export class TextPanelComponent implements OnInit, OnDestroy {
     const savedFragmentId = requestPayload.id;
     this.saveInFlight = true;
     this.saveFragmentIdInFlight = savedFragmentId;
-    this.rpcService.updateFragment$(requestPayload).subscribe({
-      next: () => {
-        this.saveInFlight = false;
-        this.saveFragmentIdInFlight = null;
-        this.saveError = null;
-        console.log('TextPanelComponent.onSave: success (optimistic accepted)');
+    const pending = new Promise<boolean>(resolve => {
+      this.rpcService.updateFragment$(requestPayload).pipe(take(1), throwIfEmpty(() => new Error("No save acknowledgement"))).subscribe({
+        next: () => {
+          this.saveInFlight = false;
+          this.saveFragmentIdInFlight = null;
+          this.saveError = null;
+          console.log('TextPanelComponent.onSave: success (optimistic accepted)');
 
-        // UpdateFragment clears the saved fragment's lock atomically. Only
-        // mirror that locally if the user is still looking at that fragment;
-        // a later selection may have acquired its own independent lock.
-        if (this.fragment?.id === savedFragmentId) {
-          this.markFragmentUnlocked();
-        }
-      },
-      error: (err) => {
-        this.saveInFlight = false;
-        this.saveFragmentIdInFlight = null;
-        console.log(`TextPanelComponent.onSave: error -> rolling back: ${err}`);
-        this.saveError = `Unable to save fragment ${savedFragmentId}: ${err instanceof Error ? err.message : String(err)}. Your changes have not been saved; you can retry.`;
-
-        const stillOnSavedFragment = this.fragment?.id === savedFragmentId;
-
-        if (stillOnSavedFragment) {
-          // ---- ROLLBACK ----
-          this.fragment = prevFragment;
-          this.currentFragment = prevFragment;
-
-          this.originalYear = prevOriginals.y;
-          this.originalMonth = prevOriginals.m;
-          this.originalDay = prevOriginals.d;
-
-          const rollDf = new DateFormatter(prevFragment.year || 0, prevFragment.month || 0, prevFragment.day || 0);
-          this.formattedDate = rollDf.formattedDate;
-          this.isDateValid = rollDf.isDateValid;
-
-          // Restore the server baseline, but preserve the unsaved Quill buffer
-          // so the user can retry after the failed RPC.
-          this.editorServerText = resolveLegacyFragmentHtml(prevFragment.text, this.legacyImageBaseUrl);
-          this.invalidateCanonicalBodyCache();
-          this.form.get('body')!.setValue(currentEditorBody, {
-            emitEvent: false,
-            emitModelToViewChange: true
-          });
-        }
-
-        /*
-         * Release the lock belonging to the request that failed, even if the
-         * user has since navigated to a different Fragment. Using the explicit
-         * fragment id avoids accidentally unlocking or rewriting the new
-         * selection.
-         */
-        void this.fragmentLockService.unlockFragmentAfterFailedEdit(savedFragmentId).then(() => {
-          // Failed-edit unlock preserves the server lock contract. A retry
-          // reacquires the lock through the existing dirty-state machinery.
-          if (!this.destroyed && this.fragment?.id === savedFragmentId && this.hasEdits) {
-            this.reconcileFragmentLock();
+          // UpdateFragment clears the saved fragment's lock atomically. Only
+          // mirror that locally if the user is still looking at that fragment;
+          // a later selection may have acquired its own independent lock.
+          this.failedUnlocks.delete(savedFragmentId);
+          if (this.fragment?.id === savedFragmentId) {
+            this.markFragmentUnlocked();
           }
-        });
+          resolve(true);
+        },
+        error: (err) => {
+          this.saveInFlight = false;
+          this.saveFragmentIdInFlight = null;
+          console.log(`TextPanelComponent.onSave: error -> rolling back: ${err}`);
+          this.saveError = `Unable to save fragment ${savedFragmentId}: ${err instanceof Error ? err.message : String(err)}. Your changes have not been saved; you can retry.`;
 
-        if (err?.status === HttpStatusCode.Unauthorized) {
-          // clear auth
-          this.accessTokenService.clearToken();
-          this.refreshTokenService.clearToken();
+          const stillOnSavedFragment = this.fragment?.id === savedFragmentId;
 
-          // go to signin; keep current URL so you can return after signing in
-          this.router.navigateByUrl(`/signin?returnUrl=${encodeURIComponent(this.router.url)}`);
-        }
-      }
+          if (stillOnSavedFragment) {
+            // ---- ROLLBACK ----
+            this.fragment = prevFragment;
+            this.currentFragment = prevFragment;
+
+            this.originalYear = prevOriginals.y;
+            this.originalMonth = prevOriginals.m;
+            this.originalDay = prevOriginals.d;
+
+            const rollDf = new DateFormatter(prevFragment.year || 0, prevFragment.month || 0, prevFragment.day || 0);
+            this.formattedDate = rollDf.formattedDate;
+            this.isDateValid = rollDf.isDateValid;
+
+            // Restore the server baseline, but preserve the unsaved Quill buffer
+            // so the user can retry after the failed RPC.
+            this.editorServerText = resolveLegacyFragmentHtml(prevFragment.text, this.legacyImageBaseUrl);
+            this.invalidateCanonicalBodyCache();
+            this.form.get('body')!.setValue(currentEditorBody, {
+              emitEvent: false,
+              emitModelToViewChange: true
+            });
+          }
+
+          /*
+           * Release the lock belonging to the request that failed, even if the
+           * user has since navigated to a different Fragment. Using the explicit
+           * fragment id avoids accidentally unlocking or rewriting the new
+           * selection.
+           */
+          void this.fragmentLockService.unlockFragmentAfterFailedEdit(savedFragmentId).then(() => {
+            // Failed-edit unlock preserves the server lock contract. A retry
+            // reacquires the lock through the existing dirty-state machinery.
+            if (!this.destroyed && this.fragment?.id === savedFragmentId && this.hasEdits) {
+              this.reconcileFragmentLock();
+            }
+          }).then(() => resolve(false), () => resolve(false));
+
+          if (err?.status === HttpStatusCode.Unauthorized &&
+              !this.accessTokenService.deferSignOutAuthenticationFailure?.()) {
+            // clear auth
+            this.accessTokenService.clearToken();
+            this.refreshTokenService.clearToken();
+
+            // go to signin; keep current URL so you can return after signing in
+            this.router.navigateByUrl(`/signin?returnUrl=${encodeURIComponent(this.router.url)}`);
+          }
+        },
+      });
     });
+    this.pendingSaves.add(pending);
+    void pending.then(() => this.pendingSaves.delete(pending), () => this.pendingSaves.delete(pending));
+    return pending;
   }
 
 
@@ -541,7 +621,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
 
   private updateEditorReadOnlyState(): void {
     const bodyCtrl = this.form.get('body')!;
-    const readOnly = this.isLockedByOther;
+    const readOnly = this.signOutFrozen || this.isLockedByOther;
 
     if (readOnly) {
       bodyCtrl.disable({ emitEvent: false });
@@ -660,7 +740,7 @@ export class TextPanelComponent implements OnInit, OnDestroy {
 
   /** An operation is never overtaken by another lock/unlock for the same id. */
   private reconcileFragmentLock(unlockReason = 'edits undone'): void {
-    if (this.destroyed || !this.fragment || this.saveFragmentIdInFlight === this.fragment.id) return;
+    if (this.lockReconciliationSuspended || this.destroyed || !this.fragment || this.saveFragmentIdInFlight === this.fragment.id) return;
 
     const fragmentId = this.fragment.id;
     if (this.lockOperations.has(fragmentId)) return;
@@ -733,6 +813,8 @@ export class TextPanelComponent implements OnInit, OnDestroy {
     const operation = { kind: 'unlock' as const, promise: Promise.resolve() as Promise<void> };
     const finished = (async () => {
       const unlocked = await this.fragmentLockService.unlockFragment(fragmentId, reason);
+      if (unlocked) this.failedUnlocks.delete(fragmentId);
+      else this.failedUnlocks.add(fragmentId);
       if (unlocked && this.fragment?.id === fragmentId) {
         this.markFragmentUnlocked();
       }
@@ -744,6 +826,35 @@ export class TextPanelComponent implements OnInit, OnDestroy {
     operation.promise = finished;
     this.lockOperations.set(fragmentId, operation);
     await finished;
+  }
+
+  /** Suspend only automatic lock reconciliation; the sign-out adapter must
+   * also freeze user input and settle saves before invoking cleanup. */
+  suspendLockReconciliation(): void {
+    this.lockReconciliationSuspended = true;
+  }
+
+  resumeLockReconciliation(): void {
+    this.lockReconciliationSuspended = false;
+    this.reconcileFragmentLock();
+  }
+
+  /** Called with reconciliation suspended, after saves have settled. */
+  async releaseLocksForSignOut(): Promise<void> {
+    if (!this.lockReconciliationSuspended || this.saveInFlight) {
+      throw new Error('Cannot release locks while editing operations are active');
+    }
+    while (this.lockOperations.size) {
+      await Promise.all([...this.lockOperations.values()].map(op => op.promise));
+    }
+    const ids = new Set(this.failedUnlocks);
+    if (this.fragment && this.isLockedByMe) ids.add(this.fragment.id);
+    for (const id of ids) {
+      await this.releaseFragmentLock(id, 'sign out');
+      if (this.failedUnlocks.has(id)) {
+        throw new Error(`Could not release fragment ${id} before sign out`);
+      }
+    }
   }
 
   async unlockFragment(fragmentId: number, reason = 'unlock'): Promise<boolean> {

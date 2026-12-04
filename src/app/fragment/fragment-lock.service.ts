@@ -46,12 +46,13 @@ export class FragmentLockService {
         }
     }
 
-    async unlockFragment(fragmentId: number, reason = 'unlock'): Promise<boolean> {
+    async unlockFragment(fragmentId: number, reason = 'unlock', sessionCleanup = false): Promise<boolean> {
         try {
             console.log(`FragmentLockService: unlocking fragment ${fragmentId}: ${reason}`);
 
             await firstValueFrom(
-                this.rpcService.unlockFragment$(fragmentId).pipe(take(1))
+                (sessionCleanup ? this.rpcService.unlockFragment$(fragmentId, true) :
+                    this.rpcService.unlockFragment$(fragmentId)).pipe(take(1))
             );
 
             console.log(`FragmentLockService: unlocked fragment ${fragmentId}: ${reason}`);
@@ -64,6 +65,23 @@ export class FragmentLockService {
             );
 
             return false;
+        }
+    }
+
+    /** Run after active editors have stopped starting operations and released their locks. */
+    async releaseSessionLocksForSignOut(): Promise<void> {
+        const generation = this.rpcService.fragmentLockGeneration;
+        await this.rpcService.settleFragmentLockOperations();
+        for (const id of this.rpcService.sessionFragmentLockIds()) {
+            if (generation !== this.rpcService.fragmentLockGeneration) {
+                throw new Error('Authentication session changed during lock cleanup');
+            }
+            if (!await this.unlockFragment(id, 'sign out session cleanup', true)) {
+                throw new Error(`Could not release fragment lock ${id}`);
+            }
+        }
+        if (generation !== this.rpcService.fragmentLockGeneration || this.rpcService.sessionFragmentLockIds().length) {
+            throw new Error('Session lock cleanup did not complete');
         }
     }
 

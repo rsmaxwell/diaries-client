@@ -1,7 +1,9 @@
 
-import { Component, EventEmitter, OnDestroy, OnInit, Output } from '@angular/core';
+import { Component, EventEmitter, OnDestroy, OnInit, Output, Injector, ViewChild, ElementRef, inject } from '@angular/core';
 import { MatIconModule, MatIconRegistry } from '@angular/material/icon';
 import { MatButtonModule } from '@angular/material/button';
+import { MatMenuModule } from '@angular/material/menu';
+import { SignOutActionService } from '../../user/signout/sign-out-action.service';
 import { MatToolbarModule } from '@angular/material/toolbar';
 import { DomSanitizer } from '@angular/platform-browser';
 import { ModelContext } from '../../model/model-context';
@@ -26,6 +28,7 @@ import { Marquee } from '../../model/marquee';
     MatToolbarModule,
     MatButtonModule,
     MatIconModule,
+    MatMenuModule,
     AsyncPipe
   ],
   templateUrl: './pageheader.component.html',
@@ -60,6 +63,13 @@ export class PageheaderComponent implements OnInit, OnDestroy {
 
 
   private destroy$ = new Subject<void>();
+  private readonly injector = inject(Injector);
+  @ViewChild('menuButton', { read: ElementRef }) private menuButton?: ElementRef<HTMLButtonElement>;
+
+  async onSignOut(): Promise<void> {
+    const signedOut = await this.injector.get(SignOutActionService).requestSignOut();
+    if (!signedOut) this.menuButton?.nativeElement.focus();
+  }
 
   constructor(
     private modelContext: ModelContext,

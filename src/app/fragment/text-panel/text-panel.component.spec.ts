@@ -1,3 +1,4 @@
+import { EditorSignOutService } from '../../user/signout/editor-sign-out.service';
 import { BehaviorSubject, Subject } from 'rxjs';
 
 import { Fragment, UpdateFragmentRequest } from '../../model/fragment';
@@ -27,7 +28,7 @@ describe('TextPanelComponent', () => {
     ...overrides
   });
 
-  function createComponent(updateResult$ = new Subject<Fragment>()) {
+  function createComponent(updateResult$ = new Subject<Fragment>(), signOut?: EditorSignOutService) {
     const selectedFragment$ = new BehaviorSubject<Fragment | null>(null);
     const selectedDiary$ = new BehaviorSubject({ id: 3, version: 1, sequence: 3, name: 'diary-1831' });
     const rpcService = {
@@ -60,7 +61,8 @@ describe('TextPanelComponent', () => {
           baseUrl: 'https://example.test/diaries-responder',
           files: 'files'
         })
-      } as any
+      } as any,
+      signOut
     );
 
     return { component, rpcService, updateResult$, selectedFragment$, fragmentLockService };
@@ -164,6 +166,43 @@ describe('TextPanelComponent', () => {
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     expect(fragmentLockService.lockFragmentForEdit).toHaveBeenCalledOnceWith(17);
     expect(component.isLockedByMe).toBeTrue();
+  });
+
+  it('does not reacquire a released lock during sign-out cleanup', async () => {
+    const { component, fragmentLockService } = createComponent();
+    component.fragment = fragment();
+    component.form.get('body')!.setValue('<p>unsaved</p>', { emitEvent: false });
+    component.suspendLockReconciliation();
+    await component.releaseLocksForSignOut();
+    expect(fragmentLockService.unlockFragment).toHaveBeenCalledOnceWith(17, 'sign out');
+    expect(fragmentLockService.lockFragmentForEdit).not.toHaveBeenCalled();
+    expect(component.form.get('body')!.value).toBe('<p>unsaved</p>');
+    expect(component.isLockedByMe).toBeFalse();
+  });
+
+  it('rejects sign-out cleanup on unlock failure and permits retry', async () => {
+    const { component, fragmentLockService } = createComponent();
+    component.fragment = fragment();
+    fragmentLockService.unlockFragment.and.resolveTo(false);
+    component.suspendLockReconciliation();
+    await expectAsync(component.releaseLocksForSignOut()).toBeRejectedWithError('Could not release fragment 17 before sign out');
+    expect(component.isLockedByMe).toBeTrue();
+    fragmentLockService.unlockFragment.and.resolveTo(true);
+    await component.releaseLocksForSignOut();
+    expect(component.isLockedByMe).toBeFalse();
+  });
+
+  it('retries a failed earlier unlock even after the selection changes', async () => {
+    const { component, fragmentLockService } = createComponent();
+    component.fragment = fragment();
+    component.suspendLockReconciliation();
+    fragmentLockService.unlockFragment.and.resolveTo(false);
+    await (component as any).releaseFragmentLock(17, 'switching fragment');
+    component.fragment = fragment({ id: 18, lock: null });
+    fragmentLockService.unlockFragment.and.resolveTo(true);
+    await component.releaseLocksForSignOut();
+    expect(fragmentLockService.unlockFragment).toHaveBeenCalledWith(17, 'sign out');
+    expect(component.fragment.id).toBe(18);
   });
 
   it('distinguishes a lock owned by another session for read-only presentation', () => {
@@ -540,6 +579,153 @@ describe('TextPanelComponent', () => {
     expect(component.saveError).toContain('update failed');
     expect(fragmentLockService.unlockFragmentAfterFailedEdit).toHaveBeenCalledOnceWith(image.id);
     expect(rpcService.updateImageFragment$).not.toHaveBeenCalled();
+  });
+
+  it('reports save success only after the transcription RPC acknowledges it', async () => {
+    const { component, updateResult$ } = createComponent();
+    const item = fragment();
+    component.fragment = item;
+    (component as any).editorServerText = item.text;
+    component.form.get('body')!.setValue('<p>Edited</p>', { emitEvent: false });
+    let result: boolean | undefined;
+    const saving = component.onSave().then(value => { result = value; });
+    await Promise.resolve();
+    expect(result).toBeUndefined();
+    updateResult$.next(item);
+    await saving;
+    expect(result).toBeTrue();
+  });
+
+  it('reports an empty transcription RPC response as failure and preserves text', async () => {
+    const { component, updateResult$ } = createComponent();
+    const item = fragment();
+    component.fragment = item;
+    (component as any).editorServerText = item.text;
+    component.form.get('body')!.setValue('<p>Edited</p>', { emitEvent: false });
+    const saving = component.onSave();
+    updateResult$.complete();
+    expect(await saving).toBeFalse();
+    expect(component.form.get('body')!.value).toBe('<p>Edited</p>');
+    expect(component.hasEdits).toBeTrue();
+  });
+
+  it('preserves transcription and restores input when sign out is cancelled', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, fragmentLockService } = createComponent(new Subject<Fragment>(), coordinator);
+    component.fragment = fragment();
+    component.form.get('body')!.setValue('<p>Draft</p>');
+    const end = jasmine.createSpy('end');
+    expect(await coordinator.signOut(async () => {
+      expect(component.signOutFrozen).toBeTrue();
+      expect(component.form.get('body')!.disabled).toBeTrue();
+      return 'cancel';
+    }, end)).toBe('cancelled');
+    expect(component.form.get('body')!.value).toBe('<p>Draft</p>');
+    expect(component.form.get('body')!.enabled).toBeTrue();
+    expect(end).not.toHaveBeenCalled();
+    expect(fragmentLockService.unlockFragment).not.toHaveBeenCalled();
+  });
+
+  it('waits for a pending transcription save before checking for unsaved edits', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, updateResult$ } = createComponent(new Subject<Fragment>(), coordinator);
+    const item = fragment();
+    component.fragment = item;
+    component.form.get('body')!.setValue('<p>Draft</p>');
+    const save = component.onSave();
+    const choose = jasmine.createSpy('choose').and.resolveTo('cancel');
+    const end = jasmine.createSpy('end');
+    const result = coordinator.signOut(choose, end);
+    await Promise.resolve();
+    expect(end).not.toHaveBeenCalled();
+    updateResult$.next(item);
+    expect(await save).toBeTrue();
+    expect(await result).toBe('signed-out');
+    expect(choose).not.toHaveBeenCalled();
+    expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves a dirty transcription through the coordinator before ending authentication', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, updateResult$, rpcService } = createComponent(new Subject<Fragment>(), coordinator);
+    const item = fragment();
+    component.fragment = item;
+    component.form.get('body')!.setValue('<p>Draft</p>');
+    const end = jasmine.createSpy('end');
+    const result = coordinator.signOut(async () => 'save', end);
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    expect(rpcService.updateFragment$).toHaveBeenCalledTimes(1);
+    expect(end).not.toHaveBeenCalled();
+    updateResult$.next(item);
+    expect(await result).toBe('signed-out');
+    expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a locally edited date through a retained lock notification', async () => {
+    const { component, selectedFragment$ } = createComponent();
+    const original = fragment();
+    component.ngOnInit();
+    selectedFragment$.next(original);
+    await Promise.resolve();
+    await Promise.resolve();
+    component.onDateSelected({ value: new Date(1942, 7, 10) } as any);
+    expect(original.day).toBe(9);
+    selectedFragment$.next(fragment({ lock: { ...original.lock!, lockTimeStamp: 2 } }));
+    expect(component.fragment?.day).toBe(10);
+    expect(component.hasEdits).toBeTrue();
+    expect(component.retainedEditConflict).toBeFalse();
+    component.ngOnDestroy();
+  });
+
+  it('keeps dirty text and the original version when retained content changes', async () => {
+    const { component, selectedFragment$, rpcService } = createComponent();
+    component.ngOnInit();
+    selectedFragment$.next(fragment());
+    await Promise.resolve();
+    await Promise.resolve();
+    component.form.get('body')!.setValue('<p>My draft</p>', { emitEvent: false });
+    selectedFragment$.next(fragment({ version: 5, text: '<p>Other edit</p>' }));
+    expect(component.form.get('body')!.value).toBe('<p>My draft</p>');
+    expect(component.fragment?.version).toBe(4);
+    expect(component.hasEdits).toBeTrue();
+    expect(component.retainedEditConflict).toBeTrue();
+    expect(await component.onSave()).toBeFalse();
+    expect(rpcService.updateFragment$).not.toHaveBeenCalled();
+    component.ngOnDestroy();
+  });
+
+  it('aborts Save sign-out after a conflicting retained notification during the choice', async () => {
+    const coordinator = new EditorSignOutService();
+    const { component, selectedFragment$, rpcService } = createComponent(new Subject<Fragment>(), coordinator);
+    component.ngOnInit();
+    selectedFragment$.next(fragment());
+    await Promise.resolve();
+    await Promise.resolve();
+    component.form.get('body')!.setValue('<p>My draft</p>', { emitEvent: false });
+    const end = jasmine.createSpy('end');
+    await expectAsync(coordinator.signOut(async () => {
+      selectedFragment$.next(fragment({ version: 5, text: '<p>Other edit</p>' }));
+      return 'save';
+    }, end)).toBeRejectedWithError(/Transcription changed on the server/);
+    expect(end).not.toHaveBeenCalled();
+    expect(rpcService.updateFragment$).not.toHaveBeenCalled();
+    expect(component.form.get('body')!.value).toBe('<p>My draft</p>');
+    expect(component.signOutFrozen).toBeFalse();
+    component.ngOnDestroy();
+  });
+
+  it('continues to load newer retained content when the editor has no local edits', async () => {
+    const { component, selectedFragment$ } = createComponent();
+    component.ngOnInit();
+    selectedFragment$.next(fragment());
+    await Promise.resolve();
+    await Promise.resolve();
+    selectedFragment$.next(fragment({ version: 5, day: 11, text: '<p>New server text</p>' }));
+    expect(component.form.get('body')!.value).toBe('<p>New server text</p>');
+    expect(component.fragment?.day).toBe(11);
+    expect(component.hasEdits).toBeFalse();
+    expect(component.retainedEditConflict).toBeFalse();
+    component.ngOnDestroy();
   });
 
 });

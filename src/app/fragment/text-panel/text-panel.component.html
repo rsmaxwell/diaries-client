@@ -11,7 +11,7 @@
           class="date-button"
           type="button"
           [class.is-invalid]="!isDateValid"
-          [disabled]="isLockedByOther"
+          [disabled]="signOutFrozen || isLockedByOther"
           [attr.aria-label]="'Edit fragment date, currently ' + formattedDate"
           (click)="editDate()">
           {{ formattedDate }}
@@ -43,7 +43,7 @@
       <button
         class="btn save-button"
         type="button"
-        [disabled]="saveInFlight || !hasEdits || isLockedByOther || !isLockedByMe || isLockTransitioning"
+        [disabled]="signOutFrozen || retainedEditConflict || saveInFlight || !hasEdits || isLockedByOther || !isLockedByMe || isLockTransitioning"
         [ngClass]="{ 'active': hasEdits && isLockedByMe && !isLockedByOther }"
         [attr.aria-busy]="saveInFlight"
         (click)="onSave()">
@@ -57,6 +57,9 @@
       <p class="panel-status lock-notice" role="status">
         Read only — locked by {{ lockOwnerDisplay }}.
       </p>
+    }
+    @if (retainedEditConflict) {
+      <p class="panel-status save-error" role="alert">This fragment changed on the server. Your local draft is preserved, but cannot be saved safely. Copy your edits before selecting another fragment or reloading.</p>
     }
     @if (saveError) {
       <p class="panel-status save-error" role="alert">{{ saveError }}</p>

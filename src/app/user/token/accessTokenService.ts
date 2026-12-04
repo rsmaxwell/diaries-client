@@ -33,6 +33,46 @@ export class AccessTokenService extends TokenService {
   private instanceId = crypto.randomUUID();
   private startedAt = Date.now();
   private duplicateSessionDetected = false;
+  private generation = 0;
+
+  private signOutProtection?: { failed: boolean; generation: number };
+
+  /** Preserve mounted editing buffers during coordinated sign-out only. */
+  protectSignOut(): { assertHealthy: () => void; release: () => void } {
+    const protection = { failed: false, generation: this.generation };
+    this.signOutProtection = protection;
+    return {
+      assertHealthy: () => {
+        if (protection.failed || protection.generation !== this.generation) {
+          throw new Error('Authentication recovery failed during sign out');
+        }
+      },
+      release: () => {
+        if (this.signOutProtection === protection) this.signOutProtection = undefined;
+      }
+    };
+  }
+
+  deferSignOutAuthenticationFailure(): boolean {
+    const protection = this.signOutProtection;
+    if (!protection || protection.generation !== this.generation) return false;
+    protection.failed = true;
+    return true;
+  }
+
+  /** Changes on authentication boundaries, not on ordinary token refresh. */
+  get authenticationGeneration(): number { return this.generation; }
+
+  beginAuthentication(): number {
+    return ++this.generation;
+  }
+
+  /** Local, tab-scoped teardown. Call only after explicit sign-out edit cleanup. */
+  clearSession(): void {
+    this.clearToken();
+    this.refreshTokenService.clearToken();
+    sessionStorage.removeItem('diaries.sessionId');
+  }
 
   constructor(private refreshTokenService: RefreshTokenService) {
     super("accessToken");
@@ -98,9 +138,7 @@ export class AccessTokenService extends TokenService {
     } else if (message.kind === 'present' && message.targetId === this.instanceId) {
       this.duplicateSessionDetected = true;
       console.warn('Editor tab inherited another active editor session; separate sign-in required');
-      this.clearToken();
-      this.refreshTokenService.clearToken();
-      sessionStorage.removeItem('diaries.sessionId');
+      this.clearSession();
       // A new sign-in creates a new session id inside the signed JWT. Changing
       // only the local session id would NOT be sufficient for responder locks.
       const destination = new URL('signin', document.baseURI);
@@ -182,6 +220,7 @@ export class AccessTokenService extends TokenService {
   }
 
   override clearToken(): void {
+    ++this.generation;
     super.clearToken();
     this.clearUserInfo();
   }

@@ -15,7 +15,7 @@ import { RpcService } from '../../mqtt/rpc.service';
 import { AccessTokenService } from '../token/accessTokenService';
 import { TokenRequestor } from '../tokenRequestor';
 import { RefreshTokenService } from '../token/refreshTokenService';
-import { forkJoin, Observable, switchMap } from 'rxjs';
+import { forkJoin, Observable, switchMap, Subscription } from 'rxjs';
 import { ConfigService } from '../../config/config.service';
 import { MqttService } from '../../mqtt/mqtt.service';
 import { ReplyHandler } from '../../utilities/replyHandler';
@@ -43,6 +43,7 @@ export class SigninComponent implements OnDestroy {
   @Input() title?: string;
 
   hide = true;
+  private signinSubscription?: Subscription;
 
   usernameFormControl = new FormControl('', [
     Validators.required,
@@ -87,8 +88,12 @@ export class SigninComponent implements OnDestroy {
     let value: Signin = Signin.fromFormGroup(this.form)
 
     console.log(`SigninComponent - using RpcService`)
-    this.rpcService.signin$(value).subscribe({
+    this.signinSubscription?.unsubscribe();
+    this.tokenRequestor.stop();
+    const generation = this.accessTokenService.beginAuthentication();
+    this.signinSubscription = this.rpcService.signin$(value).subscribe({
       next: (reply) => {
+        if (generation !== this.accessTokenService.authenticationGeneration) return;
         console.log(`SigninComponent.onSubmit: success: userId: ${reply.userId}, username: ${reply.username}, knownas: ${reply.knownAs}, sessionId: ${reply.sessionId}`)
         this.accessTokenService.setToken(reply.accessToken);
         this.accessTokenService.setUserInfo(reply.userId, reply.username, reply.knownAs, reply.sessionId);
@@ -100,6 +105,7 @@ export class SigninComponent implements OnDestroy {
         this.router.navigateByUrl(returnUrl)
       },
       error: (err) => {
+        if (generation !== this.accessTokenService.authenticationGeneration) return;
         console.log(`SigninComponent.onSubmit: error: ${err}`)
         this.alertService.error(err);
       }
@@ -107,6 +113,7 @@ export class SigninComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.signinSubscription?.unsubscribe();
     console.log("SigninComponent.ngOnDestroy")
   }
 

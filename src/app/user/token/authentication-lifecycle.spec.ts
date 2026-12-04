@@ -1,0 +1,151 @@
+import { Subject } from 'rxjs';
+import { EditorSignOutService } from '../signout/editor-sign-out.service';
+import { fakeAsync, tick } from '@angular/core/testing';
+import { AccessTokenService } from './accessTokenService';
+import { RefreshTokenService } from './refreshTokenService';
+import { TokenRequestor } from '../tokenRequestor';
+import { RefreshTokenReply } from '../../model/refresh.token';
+import { RpcService, RpcError, StaleAuthenticationError } from '../../mqtt/rpc.service';
+
+describe('0060 authentication lifecycle', () => {
+  let access: AccessTokenService;
+  let refresh: RefreshTokenService;
+  let requestor: TokenRequestor;
+  let reply: Subject<RefreshTokenReply>;
+  let router: any;
+  let saved: Map<string, string | null>;
+  const keys = ['accessToken', 'refreshToken', 'accessToken.userId', 'accessToken.username',
+    'accessToken.knownAs', 'accessToken.sessionId', 'diaries.sessionId'];
+
+  function establish(label: string): void {
+    access.beginAuthentication();
+    access.setToken(label);
+    refresh.setToken(label + '-refresh');
+    access.setUserInfo(1, 'editor', 'Editor', label + '-session');
+    sessionStorage.setItem('diaries.sessionId', label + '-session');
+  }
+
+  beforeEach(() => {
+    saved = new Map(keys.map(key => [key, sessionStorage.getItem(key)]));
+    keys.forEach(key => sessionStorage.removeItem(key));
+    refresh = new RefreshTokenService();
+    access = new AccessTokenService(refresh);
+    reply = new Subject<RefreshTokenReply>();
+    router = { navigate: jasmine.createSpy('navigate'), url: '/diaries' };
+    requestor = new TokenRequestor(access, refresh,
+      { refreshToken$: () => reply } as any, router, access);
+    establish('old');
+  });
+
+  afterEach(() => {
+    requestor.stop();
+    (access as any).channel?.close();
+    saved.forEach((value, key) => value === null ? sessionStorage.removeItem(key) : sessionStorage.setItem(key, value));
+  });
+
+  it('clears tab credentials, identity and session id and stops the timer', fakeAsync(() => {
+    sessionStorage.setItem('0060-unrelated', 'keep');
+    requestor.start(30);
+    requestor.endSession();
+    tick(60000);
+    expect(keys.every(key => sessionStorage.getItem(key) === null)).toBeTrue();
+    expect(access.getCurrentToken()).toBeNull();
+    expect(refresh.getCurrentToken()).toBeNull();
+    expect(access.userId).toBeNull();
+    expect(access.sessionId).toBeNull();
+    expect(requestor.refreshSub).toBeUndefined();
+    expect(sessionStorage.getItem('0060-unrelated')).toBe('keep');
+    sessionStorage.removeItem('0060-unrelated');
+  }));
+
+  it('ignores a late periodic refresh success after teardown', () => {
+    requestor.sendRefreshRequest().subscribe();
+    requestor.endSession();
+    reply.next(new RefreshTokenReply('obsolete', 30));
+    expect(access.getCurrentToken()).toBeNull();
+    expect(requestor.refreshSub).toBeUndefined();
+  });
+
+  it('ignores a late refresh failure after another sign-in', () => {
+    requestor.sendRefreshRequest().subscribe();
+    requestor.endSession();
+    establish('new');
+    reply.error(new Error('obsolete failure'));
+    expect(access.getCurrentToken()).toBe('new');
+    expect(refresh.getCurrentToken()).toBe('new-refresh');
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it('starts the timer after a startup refresh with the default period', () => {
+    requestor.sendRefreshRequest().subscribe();
+    reply.next(new RefreshTokenReply('fresh', 30));
+    reply.complete();
+    expect(access.getCurrentToken()).toBe('fresh');
+    expect(requestor.refreshSub?.closed).toBeFalse();
+  });
+
+  it('defers periodic authentication teardown during sign-out and aborts the attempt', async () => {
+    const coordinator = new EditorSignOutService(undefined, undefined, access);
+    const end = jasmine.createSpy('end');
+    coordinator.register({
+      freeze: () => {}, settle: async () => {}, hasUnsavedEdits: () => true,
+      save: async () => {}, resume: () => {}, releaseLocks: async () => {
+        requestor.sendRefreshRequest().subscribe();
+        reply.error(new Error('refresh failed'));
+      }
+    });
+    await expectAsync(coordinator.signOut(async () => 'discard', end))
+      .toBeRejectedWithError('Authentication recovery failed during sign out');
+    expect(end).not.toHaveBeenCalled();
+    expect(access.getCurrentToken()).toBe('old');
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(access.deferSignOutAuthenticationFailure()).toBeFalse();
+  });
+
+  it('propagates failed RPC refresh during sign-out without automatic teardown', () => {
+    const protection = access.protectSignOut();
+    const rpc = new RpcService({ getConnection: () => new Promise(() => {}) } as any,
+      {} as any, access, refresh, router);
+    const initial = new Subject<unknown>();
+    spyOn<any>(rpc, 'rpcRequest').and.returnValue(initial);
+    spyOn(rpc, 'refreshToken$').and.returnValue(reply);
+    const error = jasmine.createSpy('error');
+    (rpc as any).authorisedRpcRequest({}, 'reply', {}, () => null).subscribe({ error });
+    initial.error(new RpcError(401, 'expired'));
+    reply.error(new RpcError(401, 'refresh rejected'));
+    expect(error).toHaveBeenCalledWith(jasmine.any(RpcError));
+    expect(access.getCurrentToken()).toBe('old');
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(() => protection.assertHealthy()).toThrowError('Authentication recovery failed during sign out');
+    protection.release();
+  });
+
+  it('retains normal authentication teardown outside sign-out', () => {
+    requestor.sendRefreshRequest().subscribe();
+    reply.error(new Error('refresh failed'));
+    expect(access.getCurrentToken()).toBeNull();
+    expect(refresh.getCurrentToken()).toBeNull();
+    expect(router.navigate).toHaveBeenCalledWith(['/signin']);
+  });
+
+  for (const failure of [false, true]) {
+    it(`rejects obsolete RPC refresh ${failure ? 'failure' : 'success'} without retry or redirect`, () => {
+      const rpc = new RpcService({ getConnection: () => new Promise(() => {}) } as any,
+        {} as any, access, refresh, router);
+      const initial = new Subject<unknown>();
+      const send = spyOn<any>(rpc, 'rpcRequest').and.returnValue(initial);
+      spyOn(rpc, 'refreshToken$').and.returnValue(reply);
+      const error = jasmine.createSpy('error');
+      (rpc as any).authorisedRpcRequest({}, 'reply', {}, () => null).subscribe({ error });
+      initial.error(new RpcError(401, 'expired'));
+      requestor.endSession();
+      establish('new');
+      if (failure) reply.error(new Error('obsolete'));
+      else reply.next(new RefreshTokenReply('obsolete', 30));
+      expect(error).toHaveBeenCalledWith(jasmine.any(StaleAuthenticationError));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(access.getCurrentToken()).toBe('new');
+      expect(router.navigate).not.toHaveBeenCalled();
+    });
+  }
+});
